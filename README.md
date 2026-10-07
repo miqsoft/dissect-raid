@@ -1,0 +1,44 @@
+# Dissect RAID-recovery extension
+
+Review snapshot of the Dissect extension from the paper. It reads degraded RAID arrays and pools (missing members, unreadable sectors, or both) and returns the recoverable bytes plus a list of gaps (offset, length, reason) and parity-rebuilt ranges.
+
+## Test it (about 2 minutes)
+
+Requires Python 3.10 or newer.
+
+```
+python3 -m venv .venv && . .venv/bin/activate
+SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 pip install pytest \
+  -e ./dissect.volume -e ./dissect.btrfs -e ./dissect.extfs -e ./dissect.zfs -e ./dissect.snapraid
+for p in dissect.volume dissect.btrfs dissect.extfs dissect.zfs dissect.snapraid; do (cd $p && python -m pytest -q); done
+```
+
+Expected:
+
+| Package | Passed | Skipped |
+|---|---|---|
+| dissect.volume | 331 | 53 |
+| dissect.btrfs | 103 | 24 |
+| dissect.extfs | 28 | 0 |
+| dissect.zfs | 260 | 70 |
+| dissect.snapraid | 48 | 15 |
+
+The skipped tests need the multi-GiB evaluation corpus, which is not included. If you have it, set `RAID_CORPUS=<corpus root>` and they run as well.
+
+## What is in here
+
+| Directory | Paper pin | What the extension adds | Diff |
+|---|---|---|---|
+| `dissect.volume/` | `69e63f0` | md RAID 0/1/4/5/6/10 and nested md, DDF, LVM2 RAID, new Intel IMSM reader: partial reads with gap lists | `CHANGES/dissect.volume.patch` |
+| `dissect.btrfs/` | `34ecf68` | Btrfs RAID1/10/5/6: degraded and partial reads, checksum-checked rebuilds | `CHANGES/dissect.btrfs.patch` |
+| `dissect.extfs/` | `66fb4f3` | ext4: fallback to verified backup superblocks and group descriptors | `CHANGES/dissect.extfs.patch` |
+| `dissect.zfs/` | `6045634` | New package: ZFS RAID-Z1/2/3, dRAID and mirror pools with partial reads | whole package |
+| `dissect.snapraid/` | `26499d1` | New package: SnapRAID content and parity files, parity rebuild | whole package |
+
+The patches show our changes against upstream fox-it Dissect (`dissect.volume` d2da189, `dissect.btrfs` 0549eb0, `dissect.extfs` 3.15).
+
+Mapping ddrescue mapfiles to read errors and volume gaps to file offsets was done by the evaluation scripts; they are not part of this repository.
+
+## Note
+
+This is the pinned release, prepared for double-blind review: history removed, and identifying paths, project names and internal labels removed from comments, messages and test names (some test files renamed). No code path was changed.

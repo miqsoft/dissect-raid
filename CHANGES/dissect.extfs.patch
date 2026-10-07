@@ -1,0 +1,661 @@
+diff --git b/EXTENSION.md b/EXTENSION.md
+new file mode 100644
+index 0000000..3095ba8
+--- /dev/null
++++ b/EXTENSION.md
+@@ -0,0 +1,7 @@
++# dissect.extfs — RAID-recovery extension
++
++Base: upstream fox-it/dissect.extfs tag `3.15` (b6d907c).
++
++Changes:
++
++- Backup superblock / group-descriptor fallback: when the primary superblock or a primary group-descriptor read raises `OSError`, use a backup copy from the sparse_super / sparse_super2 groups, but only a verified one: with `metadata_csum` its own crc32c checksum must verify; without it, at least two readable copies must agree. Otherwise the primary's `OSError` is raised again (the refusal is unchanged). No unreadable primary = byte-identical to 3.15. Code: `dissect/extfs/backup.py`, two `try/except OSError` in `dissect/extfs/extfs.py`; `ExtFS.backup_used` lists every copy used. Tests: `tests/test_backup.py` (images `tests/data/ext4_csum_1k`, `ext4_csum_4k`, `ext2_nocsum_1k`). TSK counterpart: `tsk/fs/ext2fs.cpp` in the TSK extension.
+diff --git a/README.md a/README.md
+deleted file mode 100644
+index a16fd76..0000000
+--- a/README.md
++++ /dev/null
+@@ -1,55 +0,0 @@
+-# dissect.extfs
+-
+-A Dissect module implementing a parser for the ExtFS file system, the native filesystem for Linux operating systems. For
+-more information, please see [the documentation](https://docs.dissect.tools/en/latest/projects/dissect.extfs/index.html).
+-
+-## Requirements
+-
+-This project is part of the Dissect framework and requires Python.
+-
+-Information on the supported Python versions can be found in the Getting Started section of [the documentation](https://docs.dissect.tools/en/latest/index.html#getting-started).
+-
+-## Installation
+-
+-`dissect.extfs` is available on [PyPI](https://pypi.org/project/dissect.extfs/).
+-
+-```bash
+-pip install dissect.extfs
+-```
+-
+-This module is also automatically installed if you install the `dissect` package.
+-
+-## Build and test instructions
+-
+-This project uses `tox` to build source and wheel distributions. Run the following command from the root folder to build
+-these:
+-
+-```bash
+-tox -e build
+-```
+-
+-The build artifacts can be found in the `dist/` directory.
+-
+-`tox` is also used to run linting and unit tests in a self-contained environment. To run both linting and unit tests
+-using the default installed Python version, run:
+-
+-```bash
+-tox
+-```
+-
+-For a more elaborate explanation on how to build and test the project, please see [the
+-documentation](https://docs.dissect.tools/en/latest/contributing/tooling.html).
+-
+-## Contributing
+-
+-The Dissect project encourages any contribution to the codebase. To make your contribution fit into the project, please
+-refer to [the development guide](https://docs.dissect.tools/en/latest/contributing/developing.html).
+-
+-## Copyright and license
+-
+-Dissect is released as open source by Fox-IT (<https://www.fox-it.com>) part of NCC Group Plc
+-(<https://www.nccgroup.com>).
+-
+-Developed by the Dissect Team (<dissect@fox-it.com>) and made available at <https://github.com/fox-it/dissect>.
+-
+-License terms: AGPL3 (<https://www.gnu.org/licenses/agpl-3.0.html>). For more information, see the LICENSE file.
+diff --git b/dissect/extfs/backup.py b/dissect/extfs/backup.py
+new file mode 100644
+index 0000000..e916d76
+--- /dev/null
++++ b/dissect/extfs/backup.py
+@@ -0,0 +1,282 @@
++"""Backup superblock / group-descriptor fallback (an extension; not part of upstream dissect.extfs).
++
++Upstream ExtFS reads the superblock only at byte 1024 and the group-descriptor table only at the block after it.
++When one of those reads raises ``OSError`` (an unreadable sector: a ddrescue gap, a RAID stripe that cannot be
++rebuilt), the file system used to be unreadable as a whole, although ext2/3/4 keeps backup copies of both in the
++groups ``sparse_super`` (or ``sparse_super2``) names. This module finds those copies and accepts one ONLY when it is
++verified:
++
++* the file system has ``metadata_csum``: a copy is used only if its own crc32c checksum verifies (superblock:
++  ``s_checksum`` over bytes [0, 0x3FC); group descriptor: ``bg_checksum``, crc32c over the checksum seed, the
++  little-endian group number and the descriptor with its checksum field zeroed, low 16 bits). All verified copies
++  must agree (superblocks: every byte except ``s_block_group_nr`` and ``s_checksum``; descriptors: every byte);
++* no ``metadata_csum``: at least two readable copies, all of which agree as above.
++
++Anything else (no copy, one unchecked copy, copies that disagree, copies at more than one block size) raises the
++primary read's own ``OSError`` again, so the caller sees exactly the refusal it saw before.
++
++The trigger is an ``OSError`` of the primary read only. A primary superblock that reads but is not ext (magic
++mismatch), a short read at the end of the stream (``EOFError``) and every successful read are left exactly as
++upstream handles them, so without an unreadable primary the behaviour is byte-identical to dissect.extfs 3.15.
++
++Probe order (the TSK extension's tsk/fs/ext2fs.cpp reads the same offsets in the same order, so both readers record the
++same failed metadata reads):
++
++1. seed: for every block size 1 KiB .. 64 KiB (``blocks_per_group = 8 * block_size``, the mke2fs default; first data
++   block 1 for 1 KiB blocks, else 0) the superblock copies of groups 1, 3, 5, 7, 9, in that order, until the first
++   one that is structurally a backup of that group (magic, block size, blocks per group, first data block, its own
++   ``s_block_group_nr`` and position). A seed at more than one block size is ambiguous: refused.
++2. from the seed's own fields: every backup group (sparse_super2: ``s_backup_bgs``; sparse_super: 1 and the powers
++   of 3, 5, 7; neither: every group), at most ``MAX_COPIES``, read in group order.
++3. group descriptors: the same backup groups, the descriptor at (group's first block + 1) * block size +
++   group_num * desc_size.
++
++Not handled (refused as before): ``meta_bg`` descriptor layouts, non-default ``blocks_per_group`` when the primary
++superblock is unreadable, block size != cluster size (upstream refuses those anyway).
++"""
++
++from __future__ import annotations
++
++import struct
++from typing import TYPE_CHECKING, BinaryIO
++
++from dissect.util.hash.crc32c import update as _crc32c_update
++
++from dissect.extfs.c_ext import c_ext
++
++if TYPE_CHECKING:
++    from dissect.extfs.extfs import ExtFS
++
++SB_SIZE = 1024
++SB_MAGIC_OFF = 0x38
++SB_GROUP_NR = slice(0x5A, 0x5C)
++SB_CHECKSUM_OFF = 0x3FC
++GD_CHECKSUM_OFF = 0x1E
++BLOCK_SIZES = (1024, 2048, 4096, 8192, 16384, 32768, 65536)
++SEED_GROUPS = (1, 3, 5, 7, 9)
++MAX_COPIES = 32
++
++RO_COMPAT_SPARSE_SUPER = 0x0001
++RO_COMPAT_METADATA_CSUM = 0x0400
++COMPAT_SPARSE_SUPER2 = 0x0200
++INCOMPAT_META_BG = 0x0010
++INCOMPAT_CSUM_SEED = 0x2000
++
++
++def crc32c_raw(seed: int, data: bytes) -> int:
++    """The kernel's ``crc32c(seed, data)``: no pre- or post-inversion (ext4's ``ext4_chksum``)."""
++    return _crc32c_update(seed ^ 0xFFFFFFFF, data) ^ 0xFFFFFFFF
++
++
++def _u16(b: bytes, o: int) -> int:
++    return struct.unpack_from("<H", b, o)[0]
++
++
++def _u32(b: bytes, o: int) -> int:
++    return struct.unpack_from("<I", b, o)[0]
++
++
++def _read(fh: BinaryIO, offset: int, n: int) -> bytes | None:
++    """n bytes at offset; None if unreadable (OSError) or short (end of the stream)."""
++    try:
++        fh.seek(offset)
++        b = fh.read(n)
++    except OSError:
++        return None
++    return b if b is not None and len(b) == n else None
++
++
++def _first_data_block(block_size: int) -> int:
++    return 1 if block_size == 1024 else 0
++
++
++def _is_sparse_group(g: int) -> bool:
++    if g in (0, 1):
++        return True
++    for base in (3, 5, 7):
++        p = base
++        while p < g:
++            p *= base
++        if p == g:
++            return True
++    return False
++
++
++def sb_fields(raw: bytes) -> dict:
++    return {
++        "magic": _u16(raw, SB_MAGIC_OFF),
++        "inodes_count": _u32(raw, 0x00),
++        "blocks_count": _u32(raw, 0x04) | (_u32(raw, 0x150) << 32 if _u32(raw, 0x60) & 0x80 else 0),
++        "first_data_block": _u32(raw, 0x14),
++        "log_block_size": _u32(raw, 0x18),
++        "blocks_per_group": _u32(raw, 0x20),
++        "inodes_per_group": _u32(raw, 0x28),
++        "block_group_nr": _u16(raw, 0x5A),
++        "feature_compat": _u32(raw, 0x5C),
++        "feature_incompat": _u32(raw, 0x60),
++        "feature_ro_compat": _u32(raw, 0x64),
++        "uuid": raw[0x68:0x78],
++        "backup_bgs": (_u32(raw, 0x24C), _u32(raw, 0x250)),
++        "checksum_type": raw[0x175],
++        "checksum_seed": _u32(raw, 0x270),
++        "checksum": _u32(raw, SB_CHECKSUM_OFF),
++    }
++
++
++def is_backup_of(raw: bytes, block_size: int, group: int, offset: int) -> bool:
++    """Structurally the superblock copy of `group` of an ext file system with `block_size`, at `offset`."""
++    f = sb_fields(raw)
++    if f["magic"] != c_ext.EXT2_FS_MAGIC or f["log_block_size"] > 6 or (1024 << f["log_block_size"]) != block_size:
++        return False
++    if f["blocks_per_group"] == 0 or f["inodes_per_group"] == 0 or f["inodes_count"] < 10:
++        return False
++    if f["first_data_block"] != _first_data_block(block_size) or f["block_group_nr"] != group:
++        return False
++    return (group * f["blocks_per_group"] + f["first_data_block"]) * block_size == offset
++
++
++def has_metadata_csum(f: dict) -> bool:
++    return bool(f["feature_ro_compat"] & RO_COMPAT_METADATA_CSUM)
++
++
++def sb_checksum_ok(raw: bytes) -> bool:
++    f = sb_fields(raw)
++    return f["checksum_type"] == 1 and crc32c_raw(0xFFFFFFFF, raw[:SB_CHECKSUM_OFF]) == f["checksum"]
++
++
++def sb_masked(raw: bytes) -> bytes:
++    """The bytes every superblock copy shares: s_block_group_nr and s_checksum zeroed."""
++    b = bytearray(raw)
++    b[SB_GROUP_NR] = b"\x00\x00"
++    b[SB_CHECKSUM_OFF : SB_CHECKSUM_OFF + 4] = b"\x00" * 4
++    return bytes(b)
++
++
++def groups_count_of(f: dict) -> int:
++    return (f["blocks_count"] - 1 - f["first_data_block"]) // f["blocks_per_group"] + 1
++
++
++def backup_groups(f: dict, groups_count: int) -> list[int]:
++    """The groups that hold a superblock + descriptor-table backup, in order, at most MAX_COPIES."""
++    if f["feature_compat"] & COMPAT_SPARSE_SUPER2:
++        out = []
++        for g in f["backup_bgs"]:
++            if 0 < g < groups_count and g not in out:
++                out.append(g)
++        return sorted(out)[:MAX_COPIES]
++    out = []
++    for g in range(1, groups_count):
++        if not (f["feature_ro_compat"] & RO_COMPAT_SPARSE_SUPER) or _is_sparse_group(g):
++            out.append(g)
++            if len(out) == MAX_COPIES:
++                break
++    return out
++
++
++def find_backup_superblock(fh: BinaryIO) -> tuple[bytes, dict] | None:
++    """The verified backup superblock (raw 1024 bytes) and how it was found, or None (refuse)."""
++    seeds = []
++    probed = 0
++    for bs in BLOCK_SIZES:
++        fdb = _first_data_block(bs)
++        for g in SEED_GROUPS:
++            off = (g * 8 * bs + fdb) * bs
++            probed += 1
++            raw = _read(fh, off, SB_SIZE)
++            if raw is not None and is_backup_of(raw, bs, g, off):
++                seeds.append((bs, g, raw))
++                break
++    if len(seeds) != 1:
++        return None
++    bs, _, seed = seeds[0]
++    sf = sb_fields(seed)
++    groups = backup_groups(sf, groups_count_of(sf))
++    copies = []  # (group, offset, raw)
++    unreadable = []
++    for g in groups:
++        off = (g * sf["blocks_per_group"] + sf["first_data_block"]) * bs
++        raw = _read(fh, off, SB_SIZE)
++        if raw is None:
++            unreadable.append(g)
++        elif is_backup_of(raw, bs, g, off):
++            copies.append((g, off, raw))
++    csum = has_metadata_csum(sf)
++    if csum:
++        used = [c for c in copies if has_metadata_csum(sb_fields(c[2])) and sb_checksum_ok(c[2])]
++        if not used:
++            return None
++    else:
++        used = copies
++        if len(used) < 2:
++            return None
++    if any(sb_masked(c[2]) != sb_masked(used[0][2]) for c in used):
++        return None
++    g, off, raw = used[0]
++    return raw, {
++        "structure": "superblock",
++        "backup_group": g,
++        "backup_offset": off,
++        "block_size": bs,
++        "verified_by": "metadata_csum crc32c" if csum else f"{len(used)} agreeing copies (no metadata_csum)",
++        "copies_expected": len(groups),
++        "copies_read": len(copies),
++        "copies_unreadable": len(unreadable),
++        "copies_used": len(used),
++        "seed_probes": probed,
++    }
++
++
++def gd_checksum(sb: c_ext.ext4_super_block, group_num: int, desc: bytes) -> int:
++    seed = sb.s_checksum_seed if sb.s_feature_incompat & INCOMPAT_CSUM_SEED else crc32c_raw(0xFFFFFFFF, sb.s_uuid)
++    c = crc32c_raw(seed, struct.pack("<I", group_num))
++    c = crc32c_raw(c, desc[:GD_CHECKSUM_OFF])
++    c = crc32c_raw(c, b"\x00\x00")
++    c = crc32c_raw(c, desc[GD_CHECKSUM_OFF + 2 :])
++    return c & 0xFFFF
++
++
++def find_backup_group_desc(extfs: ExtFS, group_num: int) -> tuple[bytes, dict] | None:
++    """The verified backup copy (raw desc_size bytes) of group descriptor `group_num`, or None (refuse)."""
++    sb = extfs.sb
++    if sb.s_feature_incompat & INCOMPAT_META_BG:
++        return None
++    bs = extfs.block_size
++    ds = extfs._group_desc_size
++    f = {
++        "feature_compat": sb.s_feature_compat,
++        "feature_ro_compat": sb.s_feature_ro_compat,
++        "backup_bgs": tuple(sb.s_backup_bgs),
++    }
++    groups = backup_groups(f, extfs.groups_count)
++    copies = []
++    unreadable = []
++    for g in groups:
++        off = (g * sb.s_blocks_per_group + sb.s_first_data_block + 1) * bs + group_num * ds
++        raw = _read(extfs.fh, off, ds)
++        if raw is None:
++            unreadable.append(g)
++        else:
++            copies.append((g, off, raw))
++    csum = bool(sb.s_feature_ro_compat & RO_COMPAT_METADATA_CSUM)
++    if csum:
++        used = [c for c in copies if gd_checksum(sb, group_num, c[2]) == _u16(c[2], GD_CHECKSUM_OFF)]
++        if not used:
++            return None
++    else:
++        used = copies
++        if len(used) < 2:
++            return None
++    if any(c[2] != used[0][2] for c in used):
++        return None
++    g, off, raw = used[0]
++    return raw, {
++        "structure": "group_descriptor",
++        "group": group_num,
++        "backup_group": g,
++        "backup_offset": off,
++        "verified_by": "metadata_csum crc32c" if csum else f"{len(used)} agreeing copies (no metadata_csum)",
++        "copies_expected": len(groups),
++        "copies_read": len(copies),
++        "copies_unreadable": len(unreadable),
++        "copies_used": len(used),
++    }
+diff --git a/dissect/extfs/extfs.py b/dissect/extfs/extfs.py
+index 6c0e863..d897b4b 100644
+--- a/dissect/extfs/extfs.py
++++ b/dissect/extfs/extfs.py
+@@ -11,6 +11,7 @@ from uuid import UUID
+ from dissect.util import ts
+ from dissect.util.stream import RangeStream, RunlistStream
+ 
++from dissect.extfs.backup import find_backup_group_desc, find_backup_superblock
+ from dissect.extfs.c_ext import (
+     EXT2,
+     EXT3,
+@@ -39,9 +40,20 @@ log.setLevel(os.getenv("DISSECT_LOG_EXTFS", "CRITICAL"))
+ class ExtFS:
+     def __init__(self, fh: BinaryIO):
+         self.fh = fh
++        # Backup fallback extension: the verified backup copies used in place of an unreadable primary
++        # superblock / group descriptor (see dissect.extfs.backup); empty when every primary read succeeded
++        self.backup_used = []
+ 
+         fh.seek(c_ext.EXT2_SBOFF)
+-        sb = c_ext.ext4_super_block(fh)
++        try:
++            sb = c_ext.ext4_super_block(fh)
++        except OSError:
++            found = find_backup_superblock(fh)
++            if found is None:
++                raise
++            raw, info = found
++            sb = c_ext.ext4_super_block(raw)
++            self.backup_used.append(info)
+         self.sb = sb
+ 
+         if sb.s_magic != c_ext.EXT2_FS_MAGIC:
+@@ -146,7 +158,15 @@ class ExtFS:
+ 
+         offset = self.groups_offset + group_num * self._group_desc_size
+         self.fh.seek(offset)
+-        group_desc = self._group_desc_struct(self.fh)
++        try:
++            group_desc = self._group_desc_struct(self.fh)
++        except OSError:
++            found = find_backup_group_desc(self, group_num)
++            if found is None:
++                raise
++            raw, info = found
++            group_desc = self._group_desc_struct(raw)
++            self.backup_used.append(info)
+ 
+         if self._group_desc_struct == c_ext.ext4_group_desc:
+             block_bitmap = (group_desc.bg_block_bitmap_hi << 32) | group_desc.bg_block_bitmap_lo
+diff --git b/tests/data/ext2_nocsum_1k.bin.gz b/tests/data/ext2_nocsum_1k.bin.gz
+new file mode 100644
+index 0000000..b1cecf3
+Binary files /dev/null and b/tests/data/ext2_nocsum_1k.bin.gz differ
+diff --git b/tests/data/ext4_csum_1k.bin.gz b/tests/data/ext4_csum_1k.bin.gz
+new file mode 100644
+index 0000000..ae6a75e
+Binary files /dev/null and b/tests/data/ext4_csum_1k.bin.gz differ
+diff --git b/tests/data/ext4_csum_4k.bin.gz b/tests/data/ext4_csum_4k.bin.gz
+new file mode 100644
+index 0000000..6041460
+Binary files /dev/null and b/tests/data/ext4_csum_4k.bin.gz differ
+diff --git b/tests/test_backup.py b/tests/test_backup.py
+new file mode 100644
+index 0000000..0b98cb5
+--- /dev/null
++++ b/tests/test_backup.py
+@@ -0,0 +1,230 @@
++"""The backup superblock / group-descriptor fallback.
++
++Images (tests/data, built with mke2fs 1.47.0 -d, no mount; recipe: an image script in the evaluation
++repository), each holding /hello.txt and /dir/payload.bin:
++  ext4_csum_1k  48 MiB, 1 KiB blocks, 6 groups (backups 1, 3, 5), metadata_csum
++  ext4_csum_4k  160 MiB, 4 KiB blocks, 2 groups (backup 1), metadata_csum
++  ext2_nocsum_1k 48 MiB, 1 KiB blocks, 6 groups (backups 1, 3, 5), no metadata_csum, no gdt_csum
++"""
++
++from __future__ import annotations
++
++import gzip
++import hashlib
++import io
++import struct
++
++import pytest
++
++from dissect.extfs import ExtFS, backup
++from dissect.extfs.exceptions import Error
++from tests.conftest import absolute_path
++
++PAYLOAD_SHA256 = "20a67d3352e15495dbbe5e355327b5f7245cf88445f7912eceec331f9a14e019"
++HELLO = b"hello backup superblock\n"
++
++
++def _img(name: str) -> bytearray:
++    with gzip.open(absolute_path(f"data/{name}.bin.gz"), "rb") as fh:
++        return bytearray(fh.read())
++
++
++class Flaky(io.RawIOBase):
++    """A seekable view of `data` whose reads raise OSError when they touch a bad range (like a ddrescue gap)."""
++
++    def __init__(self, data: bytes, bad: list[tuple[int, int]]):
++        self.data = bytes(data)
++        self.bad = bad
++        self.pos = 0
++        self.failures = []
++
++    def seekable(self) -> bool:
++        return True
++
++    def readable(self) -> bool:
++        return True
++
++    def seek(self, pos: int, whence: int = 0) -> int:
++        self.pos = pos if whence == 0 else (self.pos + pos if whence == 1 else len(self.data) + pos)
++        return self.pos
++
++    def tell(self) -> int:
++        return self.pos
++
++    def read(self, n: int = -1) -> bytes:
++        if n is None or n < 0:
++            n = len(self.data) - self.pos
++        n = max(0, min(n, len(self.data) - self.pos))
++        for b, ln in self.bad:
++            if self.pos < b + ln and b < self.pos + n:
++                self.failures.append((self.pos, n))
++                raise OSError(f"simulated bad sector [{self.pos}:{self.pos + n})")
++        out = self.data[self.pos : self.pos + n]
++        self.pos += n
++        return out
++
++
++def _check_files(fs: ExtFS) -> None:
++    assert fs.get("/hello.txt").open().read() == HELLO
++    assert hashlib.sha256(fs.get("/dir/payload.bin").open().read()).hexdigest() == PAYLOAD_SHA256
++
++
++def _geometry(data: bytes) -> tuple[int, int, int]:
++    sb = data[1024:2048]
++    bs = 1024 << struct.unpack_from("<I", sb, 0x18)[0]
++    return bs, struct.unpack_from("<I", sb, 0x20)[0], struct.unpack_from("<I", sb, 0x14)[0]
++
++
++def _sb_off(data: bytes, g: int) -> int:
++    bs, bpg, fdb = _geometry(data)
++    return 1024 if g == 0 else (g * bpg + fdb) * bs
++
++
++def _gdt_off(data: bytes, g: int) -> int:
++    bs, bpg, fdb = _geometry(data)
++    return (g * bpg + fdb + 1) * bs
++
++
++@pytest.mark.parametrize("name", ["ext4_csum_1k", "ext4_csum_4k", "ext2_nocsum_1k"])
++def test_no_trigger_unchanged(name: str) -> None:
++    data = _img(name)
++    fs = ExtFS(io.BytesIO(bytes(data)))
++    _check_files(fs)
++    assert fs.backup_used == []
++
++
++@pytest.mark.parametrize("name", ["ext4_csum_1k", "ext4_csum_4k", "ext2_nocsum_1k"])
++def test_primary_superblock_unreadable(name: str) -> None:
++    data = _img(name)
++    ref = ExtFS(io.BytesIO(bytes(data)))
++    fh = Flaky(data, [(1024, 1024)])
++    fs = ExtFS(fh)
++    _check_files(fs)
++    (info,) = fs.backup_used
++    assert info["structure"] == "superblock"
++    assert info["backup_group"] == 1
++    assert info["block_size"] == ref.block_size
++    assert info["verified_by"] == (
++        "metadata_csum crc32c" if "csum" in name and "nocsum" not in name else "3 agreeing copies (no metadata_csum)"
++    )
++    # geometry equals the primary's; only the counters / group number / checksum may differ
++    for field in ("s_blocks_count_lo", "s_inodes_count", "s_blocks_per_group", "s_inodes_per_group", "s_uuid",
++                  "s_feature_compat", "s_feature_incompat", "s_feature_ro_compat", "s_inode_size", "s_desc_size"):
++        assert getattr(fs.sb, field) == getattr(ref.sb, field)
++    assert fs.sb.s_block_group_nr == 1
++    # seed probes: found at group 1 of the image's own block size; 5 probes at every other block size
++    assert info["seed_probes"] == 1 + 5 * 6
++
++
++def test_csum_skips_a_copy_whose_checksum_fails() -> None:
++    data = _img("ext4_csum_1k")
++    o = _sb_off(data, 1)
++    data[o + 0x100] ^= 0xFF  # inside the copy, checksum no longer verifies
++    fs = ExtFS(Flaky(data, [(1024, 1024)]))
++    _check_files(fs)
++    assert fs.backup_used[0]["backup_group"] == 3
++    assert fs.backup_used[0]["copies_used"] == 2
++
++
++def test_csum_all_copies_bad_refuses() -> None:
++    data = _img("ext4_csum_1k")
++    for g in (1, 3, 5):
++        data[_sb_off(data, g) + 0x100] ^= 0xFF
++    with pytest.raises(OSError, match="simulated bad sector"):
++        ExtFS(Flaky(data, [(1024, 1024)]))
++
++
++def test_csum_verified_copies_disagree_refuses() -> None:
++    data = _img("ext4_csum_1k")
++    o = _sb_off(data, 3)
++    # a different, but self-consistent copy: change a field and re-seal its checksum
++    data[o + 0x78] ^= 0x01  # s_volume_name[0]
++    data[o + 0x3FC : o + 0x400] = struct.pack("<I", backup.crc32c_raw(0xFFFFFFFF, bytes(data[o : o + 0x3FC])))
++    with pytest.raises(OSError, match="simulated bad sector"):
++        ExtFS(Flaky(data, [(1024, 1024)]))
++
++
++def test_nocsum_needs_two_agreeing_copies() -> None:
++    data = _img("ext2_nocsum_1k")
++    bad = [(1024, 1024), (_sb_off(data, 3), 1024), (_sb_off(data, 5), 1024)]
++    with pytest.raises(OSError, match="simulated bad sector"):
++        ExtFS(Flaky(data, bad))  # only group 1's copy is readable
++    fs = ExtFS(Flaky(data, bad[:2]))  # groups 1 and 5 readable and agreeing
++    _check_files(fs)
++    assert fs.backup_used[0]["verified_by"] == "2 agreeing copies (no metadata_csum)"
++
++
++def test_nocsum_disagreeing_copies_refuse() -> None:
++    data = _img("ext2_nocsum_1k")
++    data[_sb_off(data, 5) + 0x78] ^= 0x01
++    with pytest.raises(OSError, match="simulated bad sector"):
++        ExtFS(Flaky(data, [(1024, 1024)]))
++
++
++def test_bad_magic_is_not_a_trigger() -> None:
++    data = _img("ext4_csum_1k")
++    data[1024 + 0x38] ^= 0xFF
++    with pytest.raises(Error, match="magic mismatch"):
++        ExtFS(io.BytesIO(bytes(data)))
++
++
++def test_no_backup_on_a_one_group_fs_refuses() -> None:
++    with gzip.open(absolute_path("data/ext4.bin.gz"), "rb") as fh:
++        data = fh.read()
++    with pytest.raises(OSError, match="simulated bad sector"):
++        ExtFS(Flaky(data, [(1024, 1024)]))
++
++
++@pytest.mark.parametrize("name", ["ext4_csum_1k", "ext4_csum_4k", "ext2_nocsum_1k"])
++def test_primary_gdt_unreadable(name: str) -> None:
++    data = _img(name)
++    bs, _, fdb = _geometry(data)
++    fh = Flaky(data, [((fdb + 1) * bs, bs)])
++    fs = ExtFS(fh)
++    assert fs.backup_used == []
++    _check_files(fs)
++    assert fs.backup_used
++    assert {i["structure"] for i in fs.backup_used} == {"group_descriptor"}
++    assert all(i["backup_group"] == 1 for i in fs.backup_used)
++    ref = ExtFS(io.BytesIO(bytes(data)))
++    for i in fs.backup_used:
++        a, b = fs._read_group_desc(i["group"]), ref._read_group_desc(i["group"])
++        assert (a.bg_inode_table_lo, a.bg_block_bitmap_lo, a.bg_inode_bitmap_lo) == (
++            b.bg_inode_table_lo, b.bg_block_bitmap_lo, b.bg_inode_bitmap_lo)
++
++
++def test_gdt_csum_all_copies_bad_refuses() -> None:
++    data = _img("ext4_csum_1k")
++    bs, _, fdb = _geometry(data)
++    for g in (1, 3, 5):
++        data[_gdt_off(data, g) + 0x0] ^= 0x01  # group 0's descriptor in every backup table
++    fs = ExtFS(Flaky(data, [((fdb + 1) * bs, bs)]))
++    with pytest.raises(OSError, match="simulated bad sector"):
++        fs.get("/hello.txt").open().read()
++
++
++def test_gdt_nocsum_needs_two_agreeing_copies() -> None:
++    data = _img("ext2_nocsum_1k")
++    bs, _, fdb = _geometry(data)
++    primary = ((fdb + 1) * bs, bs)
++    bad = [primary, (_gdt_off(data, 3), bs), (_gdt_off(data, 5), bs)]
++    fs = ExtFS(Flaky(data, bad))
++    with pytest.raises(OSError, match="simulated bad sector"):
++        fs.get("/hello.txt").open().read()
++    data[_gdt_off(data, 5)] ^= 0x01
++    fs = ExtFS(Flaky(data, [primary]))
++    with pytest.raises(OSError, match="simulated bad sector"):
++        fs.get("/hello.txt").open().read()
++
++
++def test_superblock_and_gdt_both_unreadable() -> None:
++    data = _img("ext4_csum_4k")
++    fs = ExtFS(Flaky(data, [(0, 8192)]))
++    _check_files(fs)
++    assert [i["structure"] for i in fs.backup_used][0] == "superblock"
++    assert {i["structure"] for i in fs.backup_used[1:]} == {"group_descriptor"}
++
++
++def test_short_read_is_not_a_trigger() -> None:
++    with pytest.raises(EOFError):
++        ExtFS(io.BytesIO(b"\x00" * 1500))
