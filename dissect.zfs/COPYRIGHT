@@ -1,0 +1,14 @@
+This is an independent, unofficial prototype of a `dissect.zfs` package, written to
+explore filling the currently-empty `fox-it/dissect.zfs` namespace on GitHub with a
+real ZFS on-disk-format parser, in the style and conventions of the Dissect framework
+(https://github.com/fox-it/dissect).
+
+It is NOT developed, endorsed, or reviewed by Fox-IT / NCC Group Plc, and is not (yet)
+part of the official Dissect project. It is intended as a starting point that may be
+proposed to the Dissect maintainers for upstream contribution.
+
+Written to be license-compatible with the rest of the Dissect ecosystem in case of
+future upstream contribution.
+
+License terms: AGPL3 (https://www.gnu.org/licenses/agpl-3.0.html). For more
+information, see the LICENSE file.

@@ -1,0 +1,3930 @@
+diff --git a/.gitignore b/.gitignore
+index 2e944b3..49b9bc7 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -9,3 +9,4 @@ __pycache__/
+ tests/_docs/api
+ tests/_docs/build
+ .tox/
++.venv/
+diff --git a/README.md a/README.md
+deleted file mode 100644
+index 7eed565..0000000
+--- a/README.md
++++ /dev/null
+@@ -1,58 +0,0 @@
+-# dissect.btrfs
+-
+-A Dissect module implementing a parser for the Btrfs file system, a commonly used Linux filesystem. For more
+-information, please see [the documentation](https://docs.dissect.tools/en/latest/projects/dissect.btrfs/index.html).
+-
+-## Requirements
+-
+-This project is part of the Dissect framework and requires Python.
+-
+-Information on the supported Python versions can be found in the Getting Started section of [the documentation](https://docs.dissect.tools/en/latest/index.html#getting-started).
+-
+-## Installation
+-
+-`dissect.btrfs` is available on [PyPI](https://pypi.org/project/dissect.btrfs/).
+-
+-```bash
+-pip install dissect.btrfs
+-```
+-
+-This project decompresses LZO compressed file systems and can use a faster, native (Rust-based) LZO implementation,
+-instead of a slower pure Python implementation. Both implementations are provided by `dissect.util`.
+-Pre-build wheels are available for most common platforms and the native implementation will automatically be used if available.
+-In the rare case that a pre-build wheel is not available, please refer to `dissect.util` for build instructions.
+-
+-## Build and test instructions
+-
+-This project uses `tox` to build source and wheel distributions. Run the following command from the root folder to build
+-these:
+-
+-```bash
+-tox -e build
+-```
+-
+-The build artifacts can be found in the `dist/` directory.
+-
+-`tox` is also used to run linting and unit tests in a self-contained environment. To run both linting and unit tests
+-using the default installed Python version, run:
+-
+-```bash
+-tox
+-```
+-
+-For a more elaborate explanation on how to build and test the project, please see [the
+-documentation](https://docs.dissect.tools/en/latest/contributing/tooling.html).
+-
+-## Contributing
+-
+-The Dissect project encourages any contribution to the codebase. To make your contribution fit into the project, please
+-refer to [the development guide](https://docs.dissect.tools/en/latest/contributing/developing.html).
+-
+-## Copyright and license
+-
+-Dissect is released as open source by Fox-IT (<https://www.fox-it.com>) part of NCC Group Plc
+-(<https://www.nccgroup.com>).
+-
+-Developed by the Dissect Team (<dissect@fox-it.com>) and made available at <https://github.com/fox-it/dissect>.
+-
+-License terms: AGPL3 (<https://www.gnu.org/licenses/agpl-3.0.html>). For more information, see the LICENSE file.
+diff --git a/dissect/btrfs/__init__.py b/dissect/btrfs/__init__.py
+index c919606..9fcf6e0 100644
+--- a/dissect/btrfs/__init__.py
++++ b/dissect/btrfs/__init__.py
+@@ -4,6 +4,8 @@ from dissect.btrfs.btrfs import Btrfs, INode, Subvolume
+ from dissect.btrfs.exceptions import (
+     Error,
+     FileNotFoundError,
++    MemberSetError,
++    MetadataError,
+     NotADirectoryError,
+     NotASymlinkError,
+ )
+@@ -13,6 +15,8 @@ __all__ = [
+     "Error",
+     "FileNotFoundError",
+     "INode",
++    "MemberSetError",
++    "MetadataError",
+     "NotADirectoryError",
+     "NotASymlinkError",
+     "Subvolume",
+diff --git a/dissect/btrfs/btrfs.py b/dissect/btrfs/btrfs.py
+index 2e8b99e..65eb842 100644
+--- a/dissect/btrfs/btrfs.py
++++ b/dissect/btrfs/btrfs.py
+@@ -19,9 +19,12 @@ from dissect.btrfs.c_btrfs import FT_MAP, c_btrfs
+ from dissect.btrfs.exceptions import (
+     Error,
+     FileNotFoundError,
++    MetadataError,
+     NotADirectoryError,
++    SuperblockUnreadableError,
+     NotASymlinkError,
+ )
++from dissect.btrfs.member_set import apply_chunk_tree_verification, read_superblock, select_member_set
+ from dissect.btrfs.stream import ChunkStream, Extent, ExtentStream, decode_extent
+ from dissect.btrfs.tree import BTree
+ 
+@@ -38,24 +41,65 @@ class Btrfs:
+ 
+     Args:
+         fh: A file-like object for the volume to use for parsing Btrfs.
++        allow_missing_beyond_tolerance: Open the filesystem even when a chunk has more missing
++            devices than its RAID profile tolerates (default ``False``: such a chunk raises
++            :class:`Error` while the chunk tree is loaded, as before). With ``True``, bytes whose
++            only copy is on a missing device raise :class:`Error` when read with ``read()``, and
++            are reported in ``.failures`` (zero-filled in ``.data``) by
++            :meth:`~dissect.btrfs.stream.ChunkStream.read_partial`; they are never substituted.
++        configuration: Optional configuration ID (see :mod:`dissect.btrfs.member_set`) naming which
++            member set to open when the given images belong to more than one.
++
++    Member-set identity: the images are grouped by configuration ID (fsid plus the device set
++    of each member's own ``sys_chunk_array``); more than one ID without ``configuration`` raises
++    :class:`MemberSetError`. The outcome is disclosed in ``configuration_ids``,
++    ``selected_configuration_id``, ``configuration_selected_by``, ``member_identity`` and
++    ``excluded_inputs`` (and, per placed input, ``member_verification``).
+     """
+ 
+-    def __init__(self, fh: BinaryIO | list[BinaryIO]):
++    def __init__(
++        self,
++        fh: BinaryIO | list[BinaryIO],
++        allow_missing_beyond_tolerance: bool = False,
++        configuration: str | None = None,
++    ):
+         self.fhs = fh if isinstance(fh, list) else [fh]
++        self.allow_missing_beyond_tolerance = allow_missing_beyond_tolerance
+ 
+         if not self.fhs:
+             raise ValueError("At least one file-like object is required")
+ 
+         sb_fhs = []
+-        for fh in self.fhs:
+-            fh.seek(c_btrfs.BTRFS_SUPER_INFO_OFFSET)
+-            sb = c_btrfs.btrfs_super_block(fh)
++        #: {input: reason} for every input whose superblock was read from a mirror copy (64 MiB /
++        #: 256 GiB) because the primary at 64 KiB could not be read or was invalid (see read_superblock)
++        self.superblock_fallback: dict[int, str] = {}
++        #: {input: reason} for every input none of whose superblock copies could be read: an absent
++        #: device (excluded member_metadata_unreadable), whose chunks are read degraded within their profile's
++        #: tolerance as for a device not handed over at all
++        self.superblock_unreadable: dict[int, str] = {}
++        first_unreadable = None
++        for i, fh in enumerate(self.fhs):
++            try:
++                sb, sb_offset, fallback = read_superblock(fh)
++            except SuperblockUnreadableError as e:
++                first_unreadable = first_unreadable or e
++                self.superblock_unreadable[i] = str(e)
++                sb_fhs.append((None, fh))
++                continue
+             if sb.magic != c_btrfs.BTRFS_MAGIC:
+                 raise Error("Invalid btrfs superblock")
++            if fallback is not None:
++                self.superblock_fallback[i] = f"superblock copy at {sb_offset:#x} used; {fallback}"
+             sb_fhs.append((sb, fh))
++        if first_unreadable is not None and all(sb is None for sb, _ in sb_fhs):
++            raise first_unreadable  # no device has a readable superblock: the reader refuses
+ 
+-        if len({sb.fsid for sb, _ in sb_fhs}) > 1:
+-            raise ValueError("Only file-like objects of the same filesystem UUID can be used")
++        # Member-set identity: group by configuration ID, select one, verify membership, newest duplicate wins.
++        # (Replaces the blanket mixed-fsid refusal: two fsids are two configurations.)
++        member_set = select_member_set(sb_fhs, configuration)
++        self._member_set = member_set
++        all_sb_fhs = sb_fhs
++        sb_fhs = [all_sb_fhs[i] for i in member_set.placed]
+ 
+         sb_fhs = sorted(sb_fhs, key=lambda item: item[0].generation, reverse=True)
+ 
+@@ -69,6 +113,8 @@ class Btrfs:
+         self.metadata_uuid = UUID(bytes=self.sb.metadata_uuid)
+ 
+         self.devices = {sb.dev_item.devid: fh for sb, fh in sb_fhs}
++        #: ``(offset, length, reason)`` of every tree node read that failed (see :meth:`_read_node`).
++        self.metadata_failures: list[tuple[int, int, str]] = []
+ 
+         self._open_tree = lru_cache(32)(self._open_tree)
+         self.open_subvolume = lru_cache(16)(self.open_subvolume)
+@@ -76,6 +122,26 @@ class Btrfs:
+         self._logical_fh = ChunkStream(self)
+         self._initialize_chunks()
+ 
++        if member_set.pending:
++            # Members whose devid holds no SYSTEM chunk: verify them against the chunk tree's DEV_ITEMs
++            # (read from SYSTEM chunks, i.e. only from members already verified by the sys_chunk_array).
++            dev_items, error = None, None
++            try:
++                dev_items = self._chunk_tree_dev_items()
++            except Exception as e:  # noqa: BLE001 - disclosed as unverified, never silently dropped
++                error = f"{type(e).__name__}: {e}"
++            if apply_chunk_tree_verification(member_set, dev_items, error):
++                self.devices = {all_sb_fhs[i][0].dev_item.devid: all_sb_fhs[i][1] for i in member_set.placed}
++                self._logical_fh = ChunkStream(self)
++                self._initialize_chunks()
++
++        self.configuration_ids = list(member_set.configuration_ids)
++        self.selected_configuration_id = member_set.selected_configuration_id
++        self.configuration_selected_by = member_set.configuration_selected_by
++        self.member_identity = [dict(m) for m in member_set.member_identity]
++        self.excluded_inputs = [list(e) for e in member_set.excluded_inputs]
++        self.member_verification = dict(member_set.member_verification)
++
+         self._root_tree = BTree(self, root_offset=self.sb.root)
+ 
+         self.fs_tree = self.open_subvolume(c_btrfs.BTRFS_FS_TREE_OBJECTID)
+@@ -143,6 +209,7 @@ class Btrfs:
+                 break
+ 
+         chunk_tree = BTree(self, root_offset=self.sb.chunk_root)
++        self._chunk_tree = chunk_tree
+         for item, data in chunk_tree.cursor().iter(
+             objectid=c_btrfs.BTRFS_FIRST_CHUNK_TREE_OBJECTID,
+             type=c_btrfs.BTRFS_CHUNK_ITEM_KEY,
+@@ -152,6 +219,20 @@ class Btrfs:
+             chunk = c_btrfs.btrfs_chunk(data)
+             self._logical_fh.add(item.key.offset, chunk)
+ 
++    def _chunk_tree_dev_items(self) -> dict[int, str]:
++        """devid -> dev_uuid (hex) of every DEV_ITEM in the chunk tree (same BTree, cached nodes)."""
++        chunk_tree = getattr(self, "_chunk_tree", None) or BTree(self, root_offset=self.sb.chunk_root)
++        out = {}
++        for _, data in chunk_tree.cursor().iter(
++            objectid=c_btrfs.BTRFS_DEV_ITEMS_OBJECTID,
++            type=c_btrfs.BTRFS_DEV_ITEM_KEY,
++            offset=0,
++            ignore_offset=True,
++        ):
++            item = c_btrfs.btrfs_dev_item(data)
++            out[int(item.devid)] = bytes(item.uuid).hex()
++        return out
++
+     def _open_tree(self, objectid: int) -> BTree:
+         """Open a tree by object ID.
+ 
+@@ -162,6 +243,61 @@ class Btrfs:
+         root_item = c_btrfs.btrfs_root_item(data)
+         return BTree(self, root_item)
+ 
++    #: Stored checksum size per ``btrfs_super_block.csum_type`` (crc32c, xxhash64, sha256, blake2b).
++    CSUM_SIZES = {0: 4, 1: 8, 2: 32, 3: 32}
++    CSUM_NAMES = {0: "crc32c", 1: "xxhash64", 2: "sha256", 3: "blake2b"}
++
++    def data_csum(self, logical: int) -> bytes | None:
++        """The stored data checksum of the sector at ``logical`` (sector-aligned), from the csum tree.
++
++        ``None`` if the csum tree holds no checksum for that sector (a nodatasum extent, metadata,
++        or unallocated space). Raises whatever the tree read raises if the csum tree itself cannot
++        be read.
++        """
++        csum_size = self.CSUM_SIZES.get(self.sb.csum_type)
++        if csum_size is None:
++            return None
++        sector = self.sector_size
++        logical = logical // sector * sector
++        cached = getattr(self, "_csum_item_cache", None)
++        if cached is not None and cached[0] <= logical < cached[0] + cached[1] * sector:
++            i = (logical - cached[0]) // sector
++            return cached[2][i * csum_size : (i + 1) * csum_size]
++        tree = self._open_tree(c_btrfs.BTRFS_CSUM_TREE_OBJECTID)
++        objectid = c_btrfs.BTRFS_EXTENT_CSUM_OBJECTID & 0xFFFFFFFFFFFFFFFF
++        # One csum item covers at most (item size / csum size) sectors and fits in one leaf.
++        max_span = (self.node_size // csum_size + 1) * sector
++        start = max(0, logical - max_span)
++        for item, data in tree.cursor().iter(objectid, c_btrfs.BTRFS_EXTENT_CSUM_KEY, start, ignore_offset=True):
++            first = item.key.offset
++            if first > logical:
++                break
++            n = item.size // csum_size
++            if logical < first + n * sector:
++                item_bytes = bytes(data[: n * csum_size])
++                self._csum_item_cache = (first, n, item_bytes)  # consecutive sectors hit the same item
++                i = (logical - first) // sector
++                return item_bytes[i * csum_size : (i + 1) * csum_size]
++        return None
++
++    def verify_data_sector(self, logical: int, data: bytes) -> bool | None:
++        """Check one data sector's bytes against its stored checksum.
++
++        ``True``/``False`` for match/mismatch; ``None`` when it cannot be checked (no checksum for
++        this sector, or a csum type this implementation does not compute -- only crc32c is).
++        """
++        stored = self.data_csum(logical)
++        if stored is None or self.sb.csum_type != 0:
++            return None
++        return crc32c.crc32c(data).to_bytes(4, "little") == stored
++
++    def csum_unverified_reason(self, logical: int) -> str:
++        """Why :meth:`verify_data_sector` returned ``None`` for ``logical`` (for provenance strings)."""
++        if self.sb.csum_type != 0:
++            name = self.CSUM_NAMES.get(self.sb.csum_type, f"type {self.sb.csum_type}")
++            return f"unverified: data csum type {name} not implemented"
++        return "unverified: no data checksum for this sector (nodatasum or not a checksummed extent)"
++
+     def _open_default_subvolume(self) -> Subvolume:
+         """Find and open the subvolume that's configured as default."""
+         _, data = self._root_tree.find(c_btrfs.BTRFS_ROOT_TREE_DIR_OBJECTID, c_btrfs.BTRFS_DIR_ITEM_KEY)
+@@ -171,11 +307,25 @@ class Btrfs:
+     def _read_node(self, address: int) -> bytes:
+         """Helper method for reading a node.
+ 
++        A node is read through :meth:`ChunkStream.read_partial` over exactly the node's bytes, so the
++        same per-stripe fallbacks as for file data apply to metadata: a present stripe whose read fails
++        (a bad sector) is served from another copy (RAID1*/DUP/RAID10) or rebuilt from parity
++        (RAID5/6), per sub-block. If any byte of the node stays unrecoverable the read fails with
++        :class:`MetadataError` and the range is recorded in :attr:`metadata_failures`: metadata is
++        right or absent, never zero-filled. On undamaged metadata the bytes are the same as the plain
++        ``read()``. (A port of the TSK reader's ``ChunkStream::read_strict``; before, a node was
++        read through the all-or-nothing ``ChunkStream.read()``, where a present stripe's ``OSError``
++        propagated with no mirror or parity fallback.)
++
+         Args:
+             address: The node address to read.
+         """
+-        self._logical_fh.seek(address)
+-        return self._logical_fh.read(self.node_size)
++        pr = self._logical_fh.read_partial(address, self.node_size, verify_csum=False)
++        if pr.failures:
++            first = pr.failures[0]
++            self.metadata_failures.append((address, self.node_size, first.reason))
++            raise MetadataError(address, self.node_size, first.reason)
++        return pr.data
+ 
+ 
+ class Subvolume:
+diff --git a/dissect/btrfs/exceptions.py b/dissect/btrfs/exceptions.py
+index c8af770..6f328e1 100644
+--- a/dissect/btrfs/exceptions.py
++++ b/dissect/btrfs/exceptions.py
+@@ -19,3 +19,56 @@ class NotADirectoryError(Error, NotADirectoryError):
+ 
+ class NotASymlinkError(Error):
+     pass
++
++
++class MetadataError(Error, OSError):
++    """A tree node could not be read exactly: some of its bytes are on no readable copy and cannot be rebuilt.
++
++    Raised by ``Btrfs._read_node`` (a port of the TSK reader's ``ChunkStream::read_strict``). Also an
++    ``OSError``, as the bad-sector read error that escaped the old all-or-nothing node read was.
++    ``offset``/``length`` are the node's logical range, ``reason`` the first unrecoverable sub-range's reason.
++    """
++
++    def __init__(self, offset: int, length: int, reason: str):
++        super().__init__(f"tree node {offset:#x}+{length:#x} unreadable: {reason}")
++        self.offset = offset
++        self.length = length
++        self.reason = reason
++
++
++class SuperblockUnreadableError(MetadataError):
++    """No copy of a device's superblock could be read: the primary at 64 KiB raised a read error and
++    no mirror copy (64 MiB, 256 GiB, where inside the device) is readable and valid. A :class:`MetadataError`
++    (a refusal of the reader: metadata that cannot be read exactly), ``offset``/``length`` the primary's range."""
++
++    def __init__(self, offset: int, length: int, reason: str):
++        Error.__init__(self, f"superblock unreadable on every copy: {reason}")
++        self.offset = offset
++        self.length = length
++        self.reason = reason
++
++
++class MemberSetError(Error, ValueError):
++    """The given images do not form one unambiguous member set. ``reason`` is the refusal reason.
++
++    Also a ``ValueError``, as the legacy mixed-fsid refusal was. The selection state reached before the
++    refusal is attached (``configuration_ids``, ``selected_configuration_id``, ``configuration_selected_by``,
++    ``member_identity``, ``excluded_inputs``) so that a caller can disclose it.
++    """
++
++    def __init__(
++        self,
++        reason: str,
++        configuration_ids: list | None = None,
++        selected_configuration_id: str | None = None,
++        configuration_selected_by: str | None = None,
++        member_identity: list | None = None,
++        excluded_inputs: list | None = None,
++    ):
++        super().__init__(reason)
++        self.reason = reason
++        self.configuration_ids = configuration_ids or []
++        self.selected_configuration_id = selected_configuration_id
++        self.configuration_selected_by = configuration_selected_by
++        self.member_identity = member_identity or []
++        self.excluded_inputs = excluded_inputs or []
+diff --git b/dissect/btrfs/member_set.py b/dissect/btrfs/member_set.py
+new file mode 100644
+index 0000000..d842e70
+--- /dev/null
++++ b/dissect/btrfs/member_set.py
+@@ -0,0 +1,366 @@
++"""Member-set identity for Btrfs: which of the given images belong to one filesystem.
++
++An examiner may hand the reader the member images of two arrays at once. Both can carry the same
++``fsid`` (the corpus pins it). The superblock of every member still names its own array's devices:
++the ``sys_chunk_array`` lists the (devid, dev_uuid) of every SYSTEM-chunk stripe. That list is the
++member's view of its device set, and it is what splits two same-fsid arrays.
++
++Configuration ID of one input (read from that input's own primary superblock only)::
++
++    btrfs:<fsid, 32 lowercase hex>/devset:<first 16 hex of sha256("\\n".join(sorted(pairs)))>
++
++where ``pairs`` is the set of ``"<devid decimal>:<dev_uuid 32 lowercase hex>"`` strings over every
++stripe of every chunk in the member's ``sys_chunk_array``. The strings are deduplicated, sorted as
++plain ASCII strings, joined with ``"\\n"`` (no trailing newline), and encoded as ASCII. An input whose
++``sys_chunk_array`` cannot be parsed (or lists no stripe) has configuration ID ``None`` ("unlabeled").
++
++Selection (fail closed, disclose):
++
++* several non-null configuration IDs and the caller named none -> ``MemberSetError``
++  ``multiple_configurations(n=<n>: <id1>, <id2>, ...)`` (IDs sorted);
++* the caller named an ID that is not present -> ``MemberSetError``
++  ``configuration_not_found(<id>; present: <id1>, ...)``;
++* inputs of another configuration are excluded with ``other_configuration(<their id>)``; unlabeled
++  inputs with ``unlabeled_unplaced``. They are never used as devices.
++* anchor = the selected input with the newest superblock generation (ties: lowest input index).
++* a member whose (devid, dev_uuid) the anchor's ``sys_chunk_array`` lists is verified. A member whose
++  devid is listed with a different dev_uuid is excluded
++  ``foreign_member(input <i>: dev_uuid <u> != anchor <v>)``.
++* a member whose devid the anchor's ``sys_chunk_array`` does not list at all (a device that holds no
++  SYSTEM chunk, e.g. ``-m raid1`` on three devices) cannot be verified from superblocks. It is
++  verified after the chunk tree is read, against the chunk tree's ``DEV_ITEM`` for that devid (the
++  chunk tree lives in SYSTEM chunks, so it is read only from already-verified devices). On mismatch it
++  is excluded ``foreign_member(input <i>: dev_uuid <u> != anchor <v>)`` or
++  ``foreign_member(input <i>: devid <d> not in anchor chunk tree)``.
++* two inputs with the same (devid, dev_uuid): the newest generation is kept; each older one is excluded
++  ``superseded_duplicate(devid <d> generation <a> < <b>)``. Equal newest generation with different
++  superblock bytes -> ``MemberSetError`` ``slot_claimed_twice(devid <d>: inputs <i>, <j>)``. Equal
++  generation with byte-identical superblocks (the same image given twice) keeps the lowest input index
++  and excludes the other ``identical_duplicate(devid <d>: input <j> == input <i>)``.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import io
++from dataclasses import dataclass, field
++from typing import Any, BinaryIO
++
++from dissect.btrfs.c_btrfs import c_btrfs
++from dissect.btrfs.exceptions import MemberSetError
++
++SUPERBLOCK_SIZE = len(c_btrfs.btrfs_super_block)
++
++
++def sys_chunk_stripe_pairs(sb: Any) -> set[tuple[int, str]] | None:
++    """The (devid, dev_uuid hex) of every stripe in this superblock's own ``sys_chunk_array``.
++
++    ``None`` if the array cannot be parsed or lists no stripe.
++    """
++    try:
++        size = int(sb.sys_chunk_array_size)
++        raw = bytes(sb.sys_chunk_array)
++        if size <= 0 or size > len(raw):
++            return None
++        buf = io.BytesIO(raw[:size])
++        pairs: set[tuple[int, str]] = set()
++        while buf.tell() < size:
++            key = c_btrfs.btrfs_disk_key(buf)
++            if key.type != c_btrfs.BTRFS_CHUNK_ITEM_KEY:
++                return None
++            chunk = c_btrfs.btrfs_chunk(buf)
++            for stripe in chunk.stripe:
++                pairs.add((int(stripe.devid), bytes(stripe.dev_uuid).hex()))
++        return pairs or None
++    except Exception:  # noqa: BLE001 - an unparsable array means "unlabeled", never a crash
++        return None
++
++
++def devset_digest(pairs: set[tuple[int, str]]) -> str:
++    text = "\n".join(sorted({f"{devid}:{uuid}" for devid, uuid in pairs}))
++    return hashlib.sha256(text.encode("ascii")).hexdigest()[:16]
++
++
++def configuration_id(sb: Any, pairs: set[tuple[int, str]] | None) -> str | None:
++    if not pairs:
++        return None
++    return f"btrfs:{bytes(sb.fsid).hex()}/devset:{devset_digest(pairs)}"
++
++
++@dataclass
++class MemberSet:
++    """Outcome of :func:`select_member_set` (see the module docstring)."""
++
++    configuration_ids: list[str] = field(default_factory=list)
++    selected_configuration_id: str | None = None
++    configuration_selected_by: str | None = None
++    member_identity: list[dict] = field(default_factory=list)
++    excluded_inputs: list[list] = field(default_factory=list)
++    #: input indices used as devices (input order)
++    placed: list[int] = field(default_factory=list)
++    #: placed inputs whose devid the anchor's sys_chunk_array does not list (verify via chunk tree)
++    pending: list[int] = field(default_factory=list)
++    #: input -> how its membership was verified
++    member_verification: dict[int, str] = field(default_factory=dict)
++    anchor: int | None = None
++    legacy: bool = False
++
++    def as_dict(self) -> dict:
++        return {
++            "configuration_ids": list(self.configuration_ids),
++            "selected_configuration_id": self.selected_configuration_id,
++            "configuration_selected_by": self.configuration_selected_by,
++            "member_identity": [dict(m) for m in self.member_identity],
++            "excluded_inputs": [list(e) for e in self.excluded_inputs],
++        }
++
++
++#: the superblock copies btrfs writes on every device (fs/btrfs/disk-io.h btrfs_sb_offset():
++#: 64 KiB, then 16 KiB << (12 * i) for i = 1, 2: 64 MiB and 256 GiB), each only where it fits on the device.
++#: the excluded_inputs reason of a device none of whose superblock copies can be read (as dissect.volume's)
++UNREADABLE_REASON = "member_metadata_unreadable"
++SUPERBLOCK_MIRRORS = (c_btrfs.BTRFS_SUPER_INFO_OFFSET, 64 << 20, 256 << 30)
++SUPERBLOCK_CSUM_SPAN = 4096  # BTRFS_SUPER_INFO_SIZE: the checksum covers [BTRFS_CSUM_SIZE, 4096)
++
++
++def _superblock_valid(raw: bytes, offset: int) -> str | None:
++    """None if ``raw`` (4096 bytes read at ``offset``) is a valid superblock copy, else why not."""
++    sb = c_btrfs.btrfs_super_block(raw)
++    if sb.magic != c_btrfs.BTRFS_MAGIC:
++        return "bad magic"
++    if sb.bytenr != offset:
++        return f"bytenr {sb.bytenr:#x} != copy offset {offset:#x}"
++    if sb.csum_type == 0:  # crc32c; other checksum types are not verified here (unchanged behaviour)
++        from dissect.util.hash import crc32c
++
++        if crc32c.crc32c(raw[32:SUPERBLOCK_CSUM_SPAN]).to_bytes(4, "little") != bytes(raw[:4]):
++            return "checksum mismatch"
++    return None
++
++
++def read_superblock(fh: BinaryIO) -> tuple[Any, int, str | None]:
++    """The superblock to use for one device -> ``(parsed superblock, offset of the copy, fallback reason)``.
++
++    The primary copy (64 KiB) is used whenever it can be read: the upstream behaviour (a primary that
++    reads but carries no magic keeps the old refusal). When reading it raises a read error, the mirror copies
++    that lie inside the device are tried (each must carry the magic, its own offset as bytenr and, for crc32c,
++    a matching checksum), as btrfs-progs does when it recovers a device's superblock (btrfs_read_dev_super with
++    SBREAD_RECOVER: every valid copy, the highest generation wins). The fallback reason says why the primary
++    was not used. With no valid mirror, :class:`SuperblockUnreadableError` (a MetadataError: the reader refuses).
++    """
++    from dissect.btrfs.exceptions import SuperblockUnreadableError
++
++    primary = SUPERBLOCK_MIRRORS[0]
++    read_error = None
++    raw = None
++    try:
++        fh.seek(primary)
++        raw = fh.read(SUPERBLOCK_SIZE)
++    except OSError as e:
++        read_error = e
++    if raw is not None:
++        # a primary that READ is used as upstream uses it, whatever it holds (no magic: the caller's old refusal).
++        # Its bytenr and checksum are not checked: member-set tests and identity experiments patch primary
++        # superblocks without re-checksumming them, and a test here would silently switch those to a mirror.
++        return c_btrfs.btrfs_super_block(raw), primary, None
++    why = f"{type(read_error).__name__}: {read_error}"
++    size = fh.seek(0, io.SEEK_END)
++    best = None
++    for off in SUPERBLOCK_MIRRORS[1:]:
++        if off + SUPERBLOCK_CSUM_SPAN > size:
++            break
++        try:
++            fh.seek(off)
++            mraw = fh.read(SUPERBLOCK_CSUM_SPAN)
++        except OSError:
++            continue
++        if len(mraw) == SUPERBLOCK_CSUM_SPAN and _superblock_valid(mraw, off) is None:
++            msb = c_btrfs.btrfs_super_block(mraw)
++            if best is None or msb.generation > best[0].generation:
++                best = (msb, off)
++    if best is not None:
++        return best[0], best[1], f"primary superblock at {primary:#x} not used: {why}"
++    raise SuperblockUnreadableError(primary, SUPERBLOCK_CSUM_SPAN, why)
++
++
++def _raw_superblock(fh: BinaryIO, offset: int = c_btrfs.BTRFS_SUPER_INFO_OFFSET) -> bytes:
++    fh.seek(offset)
++    return fh.read(SUPERBLOCK_SIZE)
++
++
++def select_member_set(sb_fhs: list[tuple[Any, BinaryIO]], configuration: str | None = None) -> MemberSet:
++    """Group the inputs by configuration ID, select one, verify its members, resolve duplicates.
++
++    ``sb_fhs[i]`` is (parsed superblock, file handle) of input ``i``; the superblock is ``None`` for an input
++    whose every superblock copy is unreadable: it is listed with every identity field null and
++    excluded ``member_metadata_unreadable`` -- an absent device, never placed. Raises :class:`MemberSetError`
++    on a refusal; the exception carries the same attributes as the result.
++    """
++    ms = MemberSet()
++    pairs_by_input = []
++    cids = []
++    unreadable = {i for i, (sb, _) in enumerate(sb_fhs) if sb is None}
++    for i, (sb, _) in enumerate(sb_fhs):
++        if sb is None:
++            pairs_by_input.append(None)
++            cids.append(None)
++            ms.member_identity.append(
++                {"input": i, "configuration_id": None, "slot": None, "member_id": None, "generation": None}
++            )
++            continue
++        pairs = sys_chunk_stripe_pairs(sb)
++        cid = configuration_id(sb, pairs)
++        pairs_by_input.append(pairs)
++        cids.append(cid)
++        ms.member_identity.append(
++            {
++                "input": i,
++                "configuration_id": cid,
++                "slot": int(sb.dev_item.devid),
++                "member_id": bytes(sb.dev_item.uuid).hex(),
++                "generation": int(sb.generation),
++            }
++        )
++    ms.configuration_ids = sorted({c for c in cids if c is not None})
++
++    def refuse(reason: str) -> MemberSetError:
++        return MemberSetError(reason, **ms.as_dict())
++
++    if not ms.configuration_ids:
++        # No input has a parsable sys_chunk_array: keep the legacy behaviour (every input is a
++        # device; the system-chunk bootstrap then fails exactly as it did before).
++        ms.legacy = True
++        ms.placed = [i for i in range(len(sb_fhs)) if i not in unreadable]
++        ms.excluded_inputs = [[i, UNREADABLE_REASON] for i in sorted(unreadable)]
++        return ms
++
++    if configuration is not None:
++        if configuration not in ms.configuration_ids:
++            raise refuse(f"configuration_not_found({configuration}; present: {', '.join(ms.configuration_ids)})")
++        ms.selected_configuration_id = configuration
++        ms.configuration_selected_by = "caller"
++    elif len(ms.configuration_ids) > 1:
++        n = len(ms.configuration_ids)
++        raise refuse(f"multiple_configurations(n={n}: {', '.join(ms.configuration_ids)})")
++    else:
++        ms.selected_configuration_id = ms.configuration_ids[0]
++        ms.configuration_selected_by = "only_one"
++
++    excluded: dict[int, str] = {}
++    selected = []
++    for i, cid in enumerate(cids):
++        if cid is None:
++            excluded[i] = UNREADABLE_REASON if i in unreadable else "unlabeled_unplaced"
++        elif cid != ms.selected_configuration_id:
++            excluded[i] = f"other_configuration({cid})"
++        else:
++            selected.append(i)
++
++    gen = {i: int(sb_fhs[i][0].generation) for i in selected}
++    anchor = min(selected, key=lambda i: (-gen[i], i))
++    ms.anchor = anchor
++    anchor_map: dict[int, str] = {}
++    for devid, uuid in sorted(pairs_by_input[anchor]):
++        anchor_map.setdefault(devid, uuid)
++
++    candidates = []
++    for i in selected:
++        devid = ms.member_identity[i]["slot"]
++        uuid = ms.member_identity[i]["member_id"]
++        if devid in anchor_map:
++            if uuid != anchor_map[devid]:
++                excluded[i] = f"foreign_member(input {i}: dev_uuid {uuid} != anchor {anchor_map[devid]})"
++                continue
++            ms.member_verification[i] = "sys_chunk_array"
++        else:
++            ms.member_verification[i] = "pending_chunk_tree"
++        candidates.append(i)
++
++    # Duplicates of one (devid, dev_uuid): newest generation wins, never the oldest.
++    groups: dict[tuple[int, str], list[int]] = {}
++    for i in candidates:
++        groups.setdefault((ms.member_identity[i]["slot"], ms.member_identity[i]["member_id"]), []).append(i)
++    keep = set()
++    for (devid, _), members in groups.items():
++        if len(members) == 1:
++            keep.add(members[0])
++            continue
++        top = max(gen[i] for i in members)
++        tops = sorted(i for i in members if gen[i] == top)
++        winner = tops[0]
++        if len(tops) > 1:
++            # the parsed copy each input uses (that can be a mirror copy), byte for byte
++            raw_winner = sb_fhs[winner][0].dumps()
++            for j in tops[1:]:
++                if sb_fhs[j][0].dumps() != raw_winner:
++                    raise refuse(f"slot_claimed_twice(devid {devid}: inputs {winner}, {j})")
++                excluded[j] = f"identical_duplicate(devid {devid}: input {j} == input {winner})"
++        for j in members:
++            if gen[j] < top:
++                excluded[j] = f"superseded_duplicate(devid {devid} generation {gen[j]} < {top})"
++        keep.add(winner)
++
++    # Two different dev_uuids for one devid that the sys_chunk_array does not list: neither can be
++    # placed before the chunk tree says which one is genuine.
++    by_devid: dict[int, list[int]] = {}
++    for i in keep:
++        by_devid.setdefault(ms.member_identity[i]["slot"], []).append(i)
++    held = {d: sorted(v) for d, v in by_devid.items() if len(v) > 1}
++
++    ms.placed = sorted(i for i in keep if ms.member_identity[i]["slot"] not in held)
++    ms.pending = sorted(i for i in keep if ms.member_verification.get(i) == "pending_chunk_tree")
++    ms.excluded_inputs = [[i, excluded[i]] for i in sorted(excluded)]
++    for i in excluded:
++        ms.member_verification.pop(i, None)
++    return ms
++
++
++def apply_chunk_tree_verification(ms: MemberSet, dev_items: dict[int, str] | None, error: str | None) -> bool:
++    """Verify the pending members against the chunk tree's DEV_ITEMs. Returns True if ``placed`` changed.
++
++    ``dev_items`` maps devid -> dev_uuid hex, read from the chunk tree; ``None`` with ``error`` set if the
++    chunk tree's DEV_ITEMs could not be read (then the pending members stay placed, and that is disclosed
++    in ``member_verification`` as ``unverified(...)``).
++    """
++    if not ms.pending:
++        return False
++    if dev_items is None:
++        held: dict[int, list[int]] = {}
++        for i in ms.pending:
++            if i not in ms.placed:
++                held.setdefault(ms.member_identity[i]["slot"], []).append(i)
++        for devid, members in sorted(held.items()):
++            # Two dev_uuids for one devid and nothing to tell them apart: never pick one.
++            raise MemberSetError(
++                f"slot_claimed_twice(devid {devid}: inputs {members[0]}, {members[1]})", **ms.as_dict()
++            )
++        for i in ms.pending:
++            ms.member_verification[i] = f"unverified(chunk tree DEV_ITEM read failed: {error})"
++        ms.pending = []
++        return False
++
++    changed = False
++    excluded = {i: r for i, r in ms.excluded_inputs}
++    placed = set(ms.placed)
++    for i in ms.pending:
++        devid = ms.member_identity[i]["slot"]
++        uuid = ms.member_identity[i]["member_id"]
++        if devid not in dev_items:
++            reason = f"foreign_member(input {i}: devid {devid} not in anchor chunk tree)"
++        elif dev_items[devid] != uuid:
++            reason = f"foreign_member(input {i}: dev_uuid {uuid} != anchor {dev_items[devid]})"
++        else:
++            ms.member_verification[i] = "chunk_tree_dev_item"
++            if i not in placed:
++                placed.add(i)
++                changed = True
++            continue
++        excluded[i] = reason
++        ms.member_verification.pop(i, None)
++        if i in placed:
++            placed.discard(i)
++            changed = True
++    ms.placed = sorted(placed)
++    ms.pending = []
++    ms.excluded_inputs = [[i, excluded[i]] for i in sorted(excluded)]
++    return changed
+diff --git a/dissect/btrfs/stream.py b/dissect/btrfs/stream.py
+index e5a24e4..0561e18 100644
+--- a/dissect/btrfs/stream.py
++++ b/dissect/btrfs/stream.py
+@@ -4,6 +4,7 @@ import io
+ import sys
+ import zlib
+ from bisect import bisect_right
++from functools import cache
+ from typing import TYPE_CHECKING, BinaryIO, NamedTuple
+ from uuid import UUID
+ 
+@@ -34,6 +35,71 @@ if TYPE_CHECKING:
+     from dissect.btrfs.btrfs import Btrfs
+ 
+ 
++class UnrecoverableRange(NamedTuple):
++    """A byte range within a :meth:`ChunkStream.read_partial` request that could not be reconstructed.
++
++    ``offset``/``length`` are absolute stream offsets (i.e. directly comparable to the ``offset``
++    passed to ``read_partial``, not relative to it). ``reason`` is the stringified exception
++    (``Error`` or ``OSError``) that caused this specific stripe to fail.
++    """
++
++    offset: int
++    length: int
++    reason: str
++
++
++class RecoveredRange(NamedTuple):
++    """A byte range within a :meth:`ChunkStream.read_partial` request that came back correct but
++    required RAID5/6 parity reconstruction, either because the targeted physical stripe was
++    formally missing (``stripe.fh is None``), or because a present stripe's own read failed and
++    reconstruction was used as a fallback.
++
++    ``offset``/``length`` are absolute stream offsets, same convention as :class:`UnrecoverableRange`.
++    Deliberately scoped to RAID5/6 only (mirroring ``read_partial``'s own OSError-fallback scoping):
++    a DUP/mirror chunk falling back to its other copy is a normal, cheap mirror read, not parity
++    reconstruction, so it is never recorded here. A range NOT recorded here (and not in
++    ``.failures``) was a plain direct read off a present stripe -- the common "normal" case is
++    deliberately not enumerated, to avoid this list growing as large as the read itself for the
++    fully-healthy path.
++    """
++
++    offset: int
++    length: int
++    detail: str
++
++
++class PartialRead(NamedTuple):
++    """Result of :meth:`ChunkStream.read_partial`.
++
++    ``data`` is always exactly the requested ``length`` bytes: real, byte-exact content wherever
++    recoverable, zero-fill placeholder wherever not. ``failures`` lists every unrecoverable
++    sub-range, so a caller can tell which parts of ``data`` are real and which are placeholder.
++    ``recovered`` lists every sub-range that required RAID5/6 parity reconstruction to come back
++    correct.
++    """
++
++    data: bytes
++    failures: list[UnrecoverableRange]
++    recovered: list[RecoveredRange]
++
++    @property
++    def verdict(self) -> str:
++        """"normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
++        one byte was parity-reconstructed), or "partial" (some bytes unrecoverable -- see ``.failures``).
++        """
++        if self.failures:
++            return "partial"
++        if self.recovered:
++            return "recovered"
++        return "normal"
++
++    def summary(self) -> str:
++        total = len(self.data)
++        reconstructed = sum(r.length for r in self.recovered)
++        failed = sum(f.length for f in self.failures)
++        return f"{total} bytes: {total - reconstructed - failed} direct, {reconstructed} reconstructed, {failed} unrecoverable"
++
++
+ class Stripe(NamedTuple):
+     fh: BinaryIO
+     offset: int
+@@ -50,6 +116,11 @@ class Chunk(NamedTuple):
+     sub_stripes: int
+     data_stripes: int
+     stripes: list[Stripe]
++    #: True when more of this chunk's devices are missing than its profile tolerates. Only ever
++    #: set when the filesystem was opened with ``allow_missing_beyond_tolerance=True``; a stripe
++    #: of such a chunk that has no surviving copy raises :class:`Error` on read (and is reported
++    #: in :meth:`ChunkStream.read_partial`'s ``.failures``) instead of being substituted.
++    beyond_tolerance: bool = False
+ 
+ 
+ class ChunkStream(AlignedStream):
+@@ -84,6 +155,11 @@ class ChunkStream(AlignedStream):
+ 
+         ncopies, nparity, tolerated_failures = BTRFS_RAID_ATTRIBUTES[chunk.type & BTRFS_BLOCK_GROUP_PROFILE_MASK]
+         data_stripes = (chunk.num_stripes - nparity) // ncopies
++        # RAID10 survives any number of missing devices as long as no mirror group (``sub_stripes``
++        # consecutive stripes) loses every copy, and even then only that group's stripes are lost: the
++        # per-group check happens at read time (``_read_mirrored``), where ``read_partial`` turns a
++        # fully-missing group into a listed failure instead of refusing the whole chunk here.
++        is_raid10 = bool(chunk.type & BTRFS_BLOCK_GROUP.RAID10)
+ 
+         stripes = []
+         missing_devices = 0
+@@ -92,9 +168,14 @@ class ChunkStream(AlignedStream):
+             dev_uuid = UUID(bytes=stripe.dev_uuid)
+ 
+             if fh is None:
+-                if missing_devices < tolerated_failures:
+-                    missing_devices += 1
+-                else:
++                missing_devices += 1
++                # RAID10: never refused here, the per-mirror-group check is at read time.
++                # Other profiles: refused beyond tolerance unless allow_missing_beyond_tolerance is set.
++                if (
++                    missing_devices > tolerated_failures
++                    and not is_raid10
++                    and not getattr(self.btrfs, "allow_missing_beyond_tolerance", False)
++                ):
+                     raise Error(f"Missing stripe disk for chunk offset {offset:#x}: {stripe.devid} ({dev_uuid})")
+ 
+             stripe = Stripe(fh, stripe.offset, stripe.devid, dev_uuid)
+@@ -109,6 +190,9 @@ class ChunkStream(AlignedStream):
+             chunk.sub_stripes,
+             data_stripes,
+             stripes,
++            # RAID10 is never 'beyond tolerance' as a chunk: a fully-missing mirror group is a read-time
++            # failure of that group's stripes only (_read_mirrored), never a substitution.
++            missing_devices > tolerated_failures and not is_raid10,
+         )
+ 
+         idx = bisect_right(self._chunk_offsets, offset)
+@@ -143,21 +227,7 @@ class ChunkStream(AlignedStream):
+                     stripe_num, stripe_idx, stripe_offset, stripe_remaining = _get_stripe_read_info(chunk, chunk_offset)
+                     stripe_read = min(stripe_remaining, length)
+ 
+-                    stripe = chunk.stripes[stripe_idx % chunk.num_stripes]
+-                    while stripe.fh is None:
+-                        # We already checked for the maximum amount of tolerated failures when adding the chunk,
+-                        # so looping here should be safe
+-                        if chunk.type & BTRFS_BLOCK_GROUP.DUP:
+-                            stripe_idx = 1
+-                        elif chunk.type & BTRFS_BLOCK_GROUP_RAID56_MASK:
+-                            raise NotImplementedError("RAID56 recovery is not yet supported")
+-                        else:
+-                            stripe_idx += 1
+-
+-                        stripe = chunk.stripes[stripe_idx % chunk.num_stripes]
+-
+-                    stripe.fh.seek(stripe.offset + stripe_offset + stripe_num * chunk.stripe_length)
+-                    r.append(stripe.fh.read(stripe_read))
++                    r.append(_read_stripe(chunk, stripe_num, stripe_idx, stripe_offset, stripe_read))
+ 
+                     offset += stripe_read
+                     length -= stripe_read
+@@ -168,6 +238,387 @@ class ChunkStream(AlignedStream):
+ 
+         return b"".join(r)
+ 
++    def read_partial(self, offset: int, length: int, verify_csum: bool = True) -> PartialRead:
++        """Best-effort read of ``[offset, offset + length)``, tolerating per-stripe reconstruction failures.
++
++        Mirrors ``dissect.volume.raid.stream.RAID456Stream.read_partial`` and
++        ``dissect.zfs.stream.RaidzStream.read_partial`` (the same bug class, in the two sibling
++        packages in this codebase family): ``_read`` above calls ``_read_stripe`` once per stripe
++        inside a loop and lets any ``Error``/``OSError`` propagate straight out, discarding every
++        byte already decoded for earlier, perfectly good stripes in the same call. There is no way
++        to ask for "give me what you can recover, and tell me precisely which parts you can't" --
++        only all-or-nothing. This is a deliberately *new*, separate method rather than a change to
++        ``.read()``'s existing all-or-nothing contract, mirroring the same design choice made in
++        both sibling packages above.
++
++        This method always returns exactly ``length`` bytes: real, byte-exact reconstructed content
++        wherever a stripe was recoverable, and zero-fill placeholder wherever it was not -- with
++        every unrecoverable sub-range separately and precisely localized in ``.failures`` (as
++        absolute offsets into the *stream*, i.e. directly comparable to ``offset``).
++
++        Unlike ``dissect.zfs.stream.RaidzStream.read_partial`` (but like
++        ``RAID456Stream.read_partial``), a present-but-``OSError``-raising physical stripe IS
++        retried via parity reconstruction here, scoped to RAID5/6 chunks only (mirroring
++        ``RAID456Stream.read_partial``'s own choice to scope its analogous fallback to that
++        package's RAID4/5/6 stream and not its RAID10 one): ``_read_stripe``'s per-stripe dispatch
++        already knows exactly which physical ``stripe_idx`` a given call targets, so (unlike ZFS's
++        ``raidz.read_row``, which only signals "missing" via ``children`` membership with no
++        per-column attribution on a present child's own ``OSError``) there is no attribution
++        problem here -- the failing physical device is already known, so retrying via
++        ``_reconstruct_raid56`` as if it were absent for this one stripe is safe and cheap.
++
++        .. important:: **Heterogeneous bad sectors on several devices.** A stripe unit that no
++            strategy solves as a whole is re-read in sub-blocks (:data:`PARTIAL_SUBBLOCK_SIZES`),
++            and for every span the strategy is chosen from the stripes that actually fail to read
++            there (``_probe_unavailable``), not only from the first read that failed. So bad sectors
++            on more devices than the profile tolerates are recovered as long as no single position
++            is unreadable on more stripes than the profile tolerates; ``.failures`` then lists
++            exactly the positions that are, at the finest sub-block size.
++
++        .. important:: **Stale parity (write hole).** Only the sub-blocks that do not read are
++            rebuilt; every byte readable on its own device is returned as read. With
++            ``verify_csum`` (the default) every rebuilt data sector is then checked against the csum
++            tree (:meth:`_verify_rebuilt`): a mismatch turns the rebuilt bytes of that sector into a
++            failure with reason ``rebuild_csum_mismatch...`` (zero-filled), a sector with no data
++            checksum (nodatasum) is served with its recovered-range detail ending "unverified: ...".
++        """
++        if length <= 0:
++            return PartialRead(b"", [], [])
++
++        buf = bytearray(length)
++        failures: list[UnrecoverableRange] = []
++        recovered: list[RecoveredRange] = []
++
++        pos = offset
++        remaining = length
++        chunk_idx = bisect_right(self._chunk_offsets, pos)
++        chunks_len = len(self.chunks)
++
++        while remaining > 0:
++            if chunk_idx > chunks_len:
++                # No chunk covers the rest of the request -- leave it zero-filled (already true)
++                # AND flag it: "no chunk mapped" is just as much "not real data" as a
++                # reconstruction failure, from read_partial's contract's point of view.
++                failures.append(UnrecoverableRange(pos, remaining, "no chunk mapped for this offset"))
++                break
++
++            if chunk_idx == 0:
++                read_count = min(self._chunk_offsets[0] - pos, remaining)
++                pos += read_count  # legitimate sparse gap before the first chunk: zero, not a
++                remaining -= read_count  # failure -- buf is already zero, nothing to flag
++            else:
++                chunk = self.chunks[chunk_idx - 1]
++                chunk_offset = pos - chunk.offset
++                chunk_remaining = chunk.length - chunk_offset
++
++                while remaining > 0 and chunk_remaining > 0:
++                    stripe_num, stripe_idx, stripe_offset, stripe_remaining = _get_stripe_read_info(chunk, chunk_offset)
++                    stripe_read = min(stripe_remaining, remaining)
++
++                    _read_span_partial(
++                        chunk, stripe_num, stripe_idx, stripe_offset, stripe_read, pos, offset, buf, failures,
++                        recovered, 0,
++                    )
++
++                    pos += stripe_read
++                    remaining -= stripe_read
++                    chunk_offset += stripe_read
++                    chunk_remaining -= stripe_read
++
++            chunk_idx += 1
++
++        if verify_csum and recovered:
++            recovered = self._verify_rebuilt(offset, length, buf, failures, recovered)
++            failures.sort(key=lambda f: f.offset)
++            merged: list[UnrecoverableRange] = []
++            for f in failures:
++                _add_failure(merged, f.offset, f.length, f.reason)
++            failures = merged
++
++        return PartialRead(bytes(buf), failures, recovered)
++
++    def _verify_rebuilt(
++        self,
++        offset: int,
++        length: int,
++        buf: bytearray,
++        failures: list[UnrecoverableRange],
++        recovered: list[RecoveredRange],
++    ) -> list[RecoveredRange]:
++        """Check every parity-rebuilt byte against the data checksum of its sector.
++
++        For each sector (``btrfs.sector_size``, sector-aligned in logical space) that holds rebuilt
++        bytes, the sector as served (rebuilt bytes plus the bytes read directly) is hashed and
++        compared with the csum tree:
++
++        - match: the rebuilt ranges there get "; csum verified";
++        - mismatch: the rebuilt bytes of that sector are zero-filled and become failures whose
++          reason starts with :data:`REBUILD_CSUM_MISMATCH` (the directly read bytes stay as read);
++        - no checksum (nodatasum extent, metadata, csum type not supported, csum tree unreadable),
++          or part of the sector unrecoverable, inside or outside this request (the zero fill would
++          fail any checksum whatever the rebuilt bytes are): the rebuilt ranges get
++          "; unverified: <why>" and are served -- no gap, since nothing contradicts them.
++
++        Returns the new recovered list (ranges split at sector boundaries where outcomes differ).
++        """
++        fs = getattr(self, "btrfs", None)  # a stream built without a filesystem has no csum tree
++        verify = getattr(fs, "verify_data_sector", None)
++        if verify is None:
++            return recovered
++        sector = fs.sector_size
++        end = offset + length
++        outcome: dict[int, tuple[str, str]] = {}  # sector start -> (kind, text)
++
++        for r in recovered:
++            s = r.offset // sector * sector
++            while s < r.offset + r.length:
++                if s not in outcome:
++                    # Any unrecoverable (zero-filled) byte of this sector makes its checksum
++                    # meaningless: a mismatch would then say nothing about the rebuilt bytes.
++                    lost_here = any(f.offset < s + sector and s < f.offset + f.length for f in failures)
++                    if lost_here:
++                        data = b""
++                        whole = False
++                    elif s >= offset and s + sector <= end:
++                        data = bytes(buf[s - offset : s - offset + sector])
++                        whole = True
++                    else:
++                        # The sector straddles the request: fetch the rest (unverified, to avoid recursion)
++                        # and overlay the bytes this request served.
++                        outer = self.read_partial(s, sector, verify_csum=False)
++                        whole = not outer.failures
++                        tmp = bytearray(outer.data)
++                        lo, hi = max(s, offset), min(s + sector, end)
++                        tmp[lo - s : hi - s] = buf[lo - offset : hi - offset]
++                        data = bytes(tmp)
++                    if not whole:
++                        outcome[s] = ("unverified", "unverified: part of the sector is unrecoverable")
++                    else:
++                        try:
++                            ok = verify(s, data)
++                        except Exception as exc:  # noqa: BLE001 -- a damaged csum tree must not fail the read
++                            ok = None
++                            why = f"unverified: csum lookup failed ({exc})"
++                        else:
++                            why = fs.csum_unverified_reason(s) if ok is None else ""
++                        if ok is True:
++                            outcome[s] = ("ok", "csum verified")
++                        elif ok is False:
++                            outcome[s] = (
++                                "bad",
++                                f"{REBUILD_CSUM_MISMATCH}: rebuilt data sector at logical {s:#x} does not match its "
++                                "data checksum (stale or corrupt parity)",
++                            )
++                        else:
++                            outcome[s] = ("unverified", why)
++                s += sector
++
++        new_recovered: list[RecoveredRange] = []
++        for r in recovered:
++            p = r.offset
++            r_end = r.offset + r.length
++            while p < r_end:
++                s = p // sector * sector
++                q = min(r_end, s + sector)
++                kind, text = outcome[s]
++                if kind == "bad":
++                    buf[p - offset : q - offset] = bytes(q - p)
++                    failures.append(UnrecoverableRange(p, q - p, text))
++                else:
++                    detail = f"{r.detail}; {text}"
++                    last = new_recovered[-1] if new_recovered else None
++                    if last is not None and last.offset + last.length == p and last.detail == detail:
++                        new_recovered[-1] = RecoveredRange(last.offset, last.length + (q - p), detail)
++                    else:
++                        new_recovered.append(RecoveredRange(p, q - p, detail))
++                p = q
++        return new_recovered
++
++
++#: Sub-block sizes (bytes) a failed RAID5/6 stripe unit is re-read at, coarsest first. See
++#: ``_read_span_partial``: a stripe unit (``stripe_len`` bytes of one physical stripe) is much
++#: coarser than the unit a disk fails in, and parity is position-wise, so a unit that is "too many
++#: stripes missing" as a whole can still be fully recoverable sub-block by sub-block when the bad
++#: sectors on the different devices do not line up.
++PARTIAL_SUBBLOCK_SIZES: tuple[int, ...] = (4096, 512)
++
++
++def _read_span_partial(
++    chunk: Chunk,
++    stripe_num: int,
++    stripe_idx: int,
++    stripe_offset: int,
++    length: int,
++    pos: int,
++    base: int,
++    buf: bytearray,
++    failures: list[UnrecoverableRange],
++    recovered: list[RecoveredRange],
++    level: int,
++) -> None:
++    """Serve ``length`` bytes of ONE stripe unit (logical ``pos``) into ``buf``, splitting on failure.
++
++    Used by :meth:`ChunkStream.read_partial`. **Directly readable bytes are never replaced by
++    rebuilt ones.** On RAID5/6, a present stripe is read directly first; if that read fails, the
++    span is re-read in sub-blocks (:data:`PARTIAL_SUBBLOCK_SIZES`) BEFORE any parity is used, so
++    every sub-block that reads is served as read, and only the sub-blocks that do not read are
++    rebuilt, at the finest sub-block size. (Rebuilding the whole stripe unit around one bad sector
++    costs nothing while parity is right, but with stale parity -- a write hole -- it replaces
++    readable, correct bytes by wrong ones: measured in write_hole.csv, 64 KiB served
++    wrong per 16 KiB bad window.) A formally missing stripe has no directly readable bytes; it is
++    rebuilt as a whole and split only if that fails. Only sub-blocks unsolvable at the finest size
++    are recorded, coalesced with an adjacent preceding failure.
++    """
++    raid56 = bool(chunk.type & BTRFS_BLOCK_GROUP_RAID56_MASK)
++    # Every profile may split; the direct-read-first branch below is RAID5/6 only (write hole).
++    can_split = level < len(PARTIAL_SUBBLOCK_SIZES) and length > PARTIAL_SUBBLOCK_SIZES[level]
++    phys = stripe_idx % chunk.num_stripes
++
++    try:
++        if raid56 and chunk.stripes[phys].fh is not None:
++            try:
++                data = _read_stripe(chunk, stripe_num, stripe_idx, stripe_offset, length)
++                if len(data) != length:  # truncated device image: the tail is unavailable
++                    raise OSError(f"short read on stripe {phys}: wanted {length}, got {len(data)}")
++            except OSError as first:
++                if can_split:
++                    _split_span(chunk, stripe_num, stripe_idx, stripe_offset, length, pos, base, buf, failures,
++                                recovered, level)
++                    return
++                data, detail = _rebuild_unit(chunk, stripe_num, phys, stripe_offset, length, first)
++            else:
++                detail = None
++        else:
++            data, detail = _read_unit(chunk, stripe_num, stripe_idx, stripe_offset, length)
++    except (Error, OSError) as e:
++        # Every profile, not only RAID5/6: a bad sector on a mirror copy (RAID1/1C3/1C4/DUP/RAID10)
++        # or on a RAID0/single stripe fails the whole unit read, so the unit is re-read in
++        # sub-blocks and only the sub-blocks no copy can serve are listed. Before, an
++        # OSError on a non-RAID5/6 chunk escaped read_partial (the whole read failed) and a
++        # RAID10 unit whose copies failed at DIFFERENT positions was listed as lost in full.
++        if can_split:
++            _split_span(chunk, stripe_num, stripe_idx, stripe_offset, length, pos, base, buf, failures, recovered,
++                        level)
++            return
++        _add_failure(failures, pos, length, str(e))
++        return
++
++    buf[pos - base : pos - base + length] = data
++    if detail is not None:
++        recovered.append(RecoveredRange(pos, length, detail))
++
++
++def _split_span(
++    chunk: Chunk,
++    stripe_num: int,
++    stripe_idx: int,
++    stripe_offset: int,
++    length: int,
++    pos: int,
++    base: int,
++    buf: bytearray,
++    failures: list[UnrecoverableRange],
++    recovered: list[RecoveredRange],
++    level: int,
++) -> None:
++    granule = PARTIAL_SUBBLOCK_SIZES[level]
++    off = stripe_offset
++    end = stripe_offset + length
++    while off < end:
++        nxt = min(end, (off // granule + 1) * granule)
++        _read_span_partial(
++            chunk, stripe_num, stripe_idx, off, nxt - off, pos + (off - stripe_offset), base, buf,
++            failures, recovered, level + 1,
++        )
++        off = nxt
++
++
++#: Prefix of the ``UnrecoverableRange.reason`` for a rebuilt data sector whose crc32c does not
++#: match the csum tree (see :meth:`ChunkStream.read_partial`).
++REBUILD_CSUM_MISMATCH = "rebuild_csum_mismatch"
++
++
++def _add_failure(failures: list[UnrecoverableRange], pos: int, length: int, reason: str) -> None:
++    """Append a failure, coalescing with an adjacent preceding one of the same kind."""
++    if failures and failures[-1].offset + failures[-1].length == pos:
++        prev = failures[-1]
++        if prev.reason.startswith(REBUILD_CSUM_MISMATCH) == reason.startswith(REBUILD_CSUM_MISMATCH):
++            failures[-1] = UnrecoverableRange(prev.offset, prev.length + length, prev.reason)
++            return
++    failures.append(UnrecoverableRange(pos, length, reason))
++
++
++def _read_unit(
++    chunk: Chunk, stripe_num: int, stripe_idx: int, stripe_offset: int, length: int
++) -> tuple[bytes, str | None]:
++    """Read one stripe-unit span directly, or via RAID5/6 reconstruction; ``(bytes, detail)``.
++
++    ``detail`` is ``None`` for a plain direct read. On RAID5/6, a failed direct read (or a
++    formally missing stripe whose static reconstruction failed) is retried by
++    ``_reconstruct_raid56`` excluding the target, and then once more excluding every other stripe
++    that actually fails to read at this span (``_probe_unavailable``), so the strategy is chosen from
++    what is readable here rather than from which read happened to fail first.
++
++    This is the whole-span primitive: a failed direct read rebuilds the WHOLE span.
++    :meth:`ChunkStream.read_partial` uses it only for formally missing stripes and non-RAID5/6
++    chunks (see :func:`_read_span_partial`).
++    """
++    phys = stripe_idx % chunk.num_stripes
++    raid56 = bool(chunk.type & BTRFS_BLOCK_GROUP_RAID56_MASK)
++    # Mirrors exactly the check `_read_stripe` itself makes (`while stripe.fh is None`) -- masked to
++    # RAID5/6 so a DUP/mirror chunk's fallback to its other copy is never mislabeled as parity
++    # reconstruction, matching dissect.volume's RAID10 exclusion.
++    was_missing = raid56 and chunk.stripes[phys].fh is None
++    try:
++        data = _read_stripe(chunk, stripe_num, stripe_idx, stripe_offset, length)
++        if raid56 and len(data) != length:  # truncated device image: the tail is unavailable
++            raise OSError(f"short read on stripe {phys}: wanted {length}, got {len(data)}")
++    except (Error, OSError) as exc:
++        if not raid56:
++            raise
++        first = exc
++    else:
++        return data, (f"stripe {phys} missing" if was_missing else None)
++
++    return _rebuild_unit(chunk, stripe_num, phys, stripe_offset, length, None if was_missing else first)
++
++
++def _rebuild_unit(
++    chunk: Chunk, stripe_num: int, phys: int, stripe_offset: int, length: int, first: Exception | None
++) -> tuple[bytes, str]:
++    """Rebuild physical stripe ``phys`` at this span from parity; ``first`` is the failed direct
++    read's exception, or ``None`` for a formally missing stripe."""
++    if first is None:
++        detail = f"stripe {phys} missing"
++    else:
++        detail = f"stripe read failed ({first}), reconstructed"
++        try:
++            return _reconstruct_raid56(chunk, stripe_num, phys, stripe_offset, length), detail
++        except (Error, OSError):
++            pass
++    extra = _probe_unavailable(chunk, stripe_num, stripe_offset, length, exclude=phys)
++    return _reconstruct_raid56(chunk, stripe_num, phys, stripe_offset, length, extra_missing=extra), detail
++
++
++def _probe_unavailable(chunk: Chunk, row: int, stripe_offset: int, length: int, exclude: int) -> frozenset[int]:
++    """Physical stripe indices (other than ``exclude``) that are absent, or fail/short-read at this span."""
++    bad = set()
++    for p, s in enumerate(chunk.stripes):
++        if p == exclude:
++            continue
++        if s.fh is None:
++            bad.add(p)
++            continue
++        try:
++            s.fh.seek(s.offset + stripe_offset + row * chunk.stripe_length)
++            got = s.fh.read(length)
++        except OSError:
++            bad.add(p)
++            continue
++        if len(got) != length:
++            bad.add(p)
++    return frozenset(bad)
++
+ 
+ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int]:
+     # Reference: __btrfs_map_block
+@@ -183,8 +634,15 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
+         # We don't care from which duplicate we read
+         stripe_idx = 0
+     elif chunk.type & BTRFS_BLOCK_GROUP.RAID10:
++        # Reference: __btrfs_map_block (BTRFS_BLOCK_GROUP_RAID10):
++        #   factor = num_stripes / sub_stripes; stripe_index = (stripe_nr % factor) * sub_stripes;
++        #   stripe_nr /= factor
++        # The ``sub_stripes`` consecutive physical stripes starting at ``stripe_index`` are the mirror
++        # copies of one another. Without the ``* sub_stripes`` the second stripe of every row was read
++        # from the mirror copy of the first one (wrong bytes, silently, with all devices present).
+         factor = chunk.num_stripes // chunk.sub_stripes
+         stripe_num, stripe_idx = divmod(stripe_num, factor)
++        stripe_idx *= chunk.sub_stripes
+     elif chunk.type & BTRFS_BLOCK_GROUP_RAID56_MASK:
+         stripe_num, stripe_idx = divmod(stripe_num, chunk.data_stripes)
+         stripe_idx = (stripe_num + stripe_idx) % chunk.num_stripes
+@@ -199,6 +657,317 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
+     return stripe_num, stripe_idx, stripe_offset, stripe_remaining
+ 
+ 
++def _read_stripe(chunk: Chunk, stripe_num: int, stripe_idx: int, stripe_offset: int, length: int) -> bytes:
++    """Read ``length`` bytes at ``stripe_offset`` within logical row ``stripe_num``, for the physical
++    stripe at (rotated) column ``stripe_idx``.
++
++    Transparently resolves missing devices: for ``DUP`` chunks this simply picks the surviving copy, and
++    for RAID5/6 chunks this reconstructs the missing stripe from parity if necessary.
++
++    Args:
++        chunk: The chunk to read from.
++        stripe_num: The logical row within the chunk (i.e. which "round" of stripes).
++        stripe_idx: The physical stripe (device) index to read from, prior to wrapping with ``num_stripes``.
++        stripe_offset: The byte offset within the stripe to start reading from.
++        length: The amount of bytes to read.
++    """
++    if chunk.type & BTRFS_BLOCK_GROUP.RAID10:
++        # Only the copies of this stripe's own mirror group are ever read (the generic
++        # ``stripe_idx += 1`` below would step into the next group: different data).
++        return _read_mirrored(chunk, stripe_num, stripe_idx % chunk.num_stripes, stripe_offset, length)
++
++    if chunk.type & (BTRFS_BLOCK_GROUP_RAID1_MASK | BTRFS_BLOCK_GROUP.DUP):
++        # Every stripe of a RAID1/RAID1C3/RAID1C4/DUP chunk is a full copy: serve the span from the
++        # first copy whose own read succeeds (the kernel retries the next mirror on a read error).
++        # Before, only stripe 0 was read while present, and its OSError ended the read.
++        return _read_any_copy(chunk, stripe_num, stripe_offset, length)
++
++    stripe = chunk.stripes[stripe_idx % chunk.num_stripes]
++
++    if stripe.fh is None and chunk.beyond_tolerance:
++        # More devices are missing than this chunk's profile tolerates (only possible when the
++        # filesystem was opened with ``allow_missing_beyond_tolerance=True``). The fallbacks
++        # below assume ChunkStream.add() already guaranteed a surviving copy; here nothing does.
++        # In particular the generic ``stripe_idx += 1`` fallback would, for RAID0/SINGLE, read the
++        # NEXT device at the same offset -- someone else's bytes, returned as if they were this
++        # stripe's. So only a genuine surviving copy is ever used, and otherwise this raises.
++        return _read_stripe_beyond_tolerance(chunk, stripe_num, stripe_idx, stripe_offset, length)
++
++    while stripe.fh is None:
++        # We already checked for the maximum amount of tolerated failures when adding the chunk,
++        # so looping here should be safe
++        if chunk.type & BTRFS_BLOCK_GROUP.DUP:
++            stripe_idx = 1
++        elif chunk.type & BTRFS_BLOCK_GROUP_RAID56_MASK:
++            return _reconstruct_raid56(chunk, stripe_num, stripe_idx % chunk.num_stripes, stripe_offset, length)
++        else:
++            stripe_idx += 1
++
++        stripe = chunk.stripes[stripe_idx % chunk.num_stripes]
++
++    stripe.fh.seek(stripe.offset + stripe_offset + stripe_num * chunk.stripe_length)
++    return stripe.fh.read(length)
++
++
++def _read_any_copy(chunk: Chunk, stripe_num: int, stripe_offset: int, length: int) -> bytes:
++    """Read a span of a RAID1/RAID1C3/RAID1C4/DUP chunk from the first present copy whose read succeeds.
++
++    Raises ``Error`` when no copy could be read (every copy missing, raising ``OSError`` or reading
++    short), so :meth:`ChunkStream.read_partial` lists exactly that span as a failure.
++    """
++    reasons = []
++    for idx, stripe in enumerate(chunk.stripes):
++        if stripe.fh is None:
++            reasons.append(f"stripe {idx} (devid {stripe.devid}) missing")
++            continue
++        try:
++            stripe.fh.seek(stripe.offset + stripe_offset + stripe_num * chunk.stripe_length)
++            data = stripe.fh.read(length)
++        except OSError as e:
++            reasons.append(f"stripe {idx} (devid {stripe.devid}) read failed: {e}")
++            continue
++        if len(data) != length:
++            reasons.append(f"stripe {idx} (devid {stripe.devid}) short read {len(data)}/{length}")
++            continue
++        return data
++    if all(stripe.fh is None for stripe in chunk.stripes):
++        profile = chunk.type & BTRFS_BLOCK_GROUP_PROFILE_MASK
++        raise Error(
++            f"No surviving copy for chunk {chunk.offset:#x} ({profile!r}): all {chunk.num_stripes} stripes missing"
++        )
++    raise Error(f"No readable copy for chunk offset {chunk.offset:#x} row {stripe_num}: " + "; ".join(reasons))
++
++
++def _read_mirrored(chunk: Chunk, stripe_num: int, stripe_idx: int, stripe_offset: int, length: int) -> bytes:
++    """Read a RAID10 stripe from the first present copy of its mirror group whose own read succeeds.
++
++    The group is the ``sub_stripes`` consecutive stripes starting at ``stripe_idx - stripe_idx %
++    sub_stripes`` (``__btrfs_map_block``). Mirrors the kernel's retry of the next mirror on a failed
++    read. Raises ``Error`` when no copy of the group could be read (every copy's device missing, or
++    every present copy's read raising ``OSError``), so ``read_partial`` lists the range as a failure.
++    """
++    sub = chunk.sub_stripes
++    base = stripe_idx - stripe_idx % sub
++    reasons = []
++    for i in range(sub):
++        idx = base + (stripe_idx - base + i) % sub
++        stripe = chunk.stripes[idx]
++        if stripe.fh is None:
++            reasons.append(f"stripe {idx} (devid {stripe.devid}) missing")
++            continue
++        try:
++            stripe.fh.seek(stripe.offset + stripe_offset + stripe_num * chunk.stripe_length)
++            return stripe.fh.read(length)
++        except OSError as e:
++            reasons.append(f"stripe {idx} (devid {stripe.devid}) read failed: {e}")
++    raise Error(f"No readable copy for chunk offset {chunk.offset:#x} row {stripe_num}: " + "; ".join(reasons))
++
++
++def _read_stripe_beyond_tolerance(
++    chunk: Chunk, stripe_num: int, stripe_idx: int, stripe_offset: int, length: int
++) -> bytes:
++    """Read a stripe whose device is missing, in a chunk with more missing devices than its profile
++    tolerates. Returns bytes only from a genuine surviving copy; raises :class:`Error` otherwise.
++
++    - RAID1/RAID1C3/RAID1C4/DUP: every stripe of the chunk is a full copy, so any present stripe
++      at the same offset is a correct copy.
++    - RAID5/RAID6: parity reconstruction, which itself raises when too few peers survive.
++    - RAID0/SINGLE: no redundancy -- the stripe's bytes exist only on the missing device.
++    - RAID10: raises (conservative: the mirror of this stripe is not resolved here, so a present
++      stripe elsewhere in the chunk is never assumed to be its copy).
++    """
++    idx = stripe_idx % chunk.num_stripes
++    missing = chunk.stripes[idx]
++    profile = chunk.type & BTRFS_BLOCK_GROUP_PROFILE_MASK
++
++    if chunk.type & BTRFS_BLOCK_GROUP_RAID56_MASK:
++        return _reconstruct_raid56(chunk, stripe_num, idx, stripe_offset, length)
++
++    if chunk.type & (BTRFS_BLOCK_GROUP_RAID1_MASK | BTRFS_BLOCK_GROUP.DUP):
++        for copy in chunk.stripes:
++            if copy.fh is not None:
++                copy.fh.seek(copy.offset + stripe_offset + stripe_num * chunk.stripe_length)
++                return copy.fh.read(length)
++        raise Error(
++            f"No surviving copy for chunk {chunk.offset:#x} ({profile!r}): all {chunk.num_stripes} stripes missing"
++        )
++
++    raise Error(
++        f"Stripe {idx} of chunk {chunk.offset:#x} ({profile!r}) is on missing device {missing.devid} "
++        f"({missing.dev_uuid}) and the profile holds no other copy of it"
++    )
++
++
++def _reconstruct_raid56(
++    chunk: Chunk,
++    row: int,
++    missing_idx: int,
++    stripe_offset: int,
++    length: int,
++    extra_missing: frozenset[int] = frozenset(),
++) -> bytes:
++    """Reconstruct the data for a missing (degraded) RAID5/6 stripe from its surviving peers.
++
++    Btrfs RAID5/6 chunks rotate their P (and, for RAID6, Q) parity across the participating devices on a
++    per-``row`` basis (a "row" being one pass of ``stripe_length`` bytes over all data stripes). For a given
++    row, the physical stripe (device) holding logical data column ``c`` (``0 <= c < data_stripes``) is::
++
++        physical_index = (row + c) % num_stripes
++
++    with column ``data_stripes`` holding P, and (RAID6 only) column ``data_stripes + 1`` holding Q. This
++    mirrors ``__btrfs_map_block``/``_get_stripe_read_info`` above, just solved in reverse to find which
++    logical column a given physical stripe represents for this row.
++
++    RAID5 (and single-data-disk-loss RAID6) reconstruction is a straight XOR of all surviving stripes in the
++    row, since P is defined such that ``D_0 ^ D_1 ^ ... ^ D_(k-1) ^ P == 0``. Reconstructing a missing data
++    disk while Q (but not P) is also missing solves the single Q equation for the one unknown. Reconstructing
++    two missing data disks (only possible on RAID6, which tolerates 2 failures) uses the standard RAID6 dual
++    erasure recovery (see e.g. H. Peter Anvin, "The mathematics of RAID-6").
++
++    Args:
++        chunk: The chunk to reconstruct a stripe for.
++        row: The logical row within the chunk.
++        missing_idx: The (already wrapped) physical stripe index that is missing and needs reconstructing.
++        stripe_offset: The byte offset within the stripe to start reading from.
++        length: The amount of bytes to reconstruct.
++        extra_missing: Further physical stripe indices to treat as unavailable for this span (present
++            devices whose read is known to fail here), so the strategy is chosen from the real
++            unavailable set.
++    """
++    num_stripes = chunk.num_stripes
++    data_stripes = chunk.data_stripes
++    is_raid6 = bool(chunk.type & BTRFS_BLOCK_GROUP.RAID6)
++
++    def column_of(physical_idx: int) -> int:
++        return (physical_idx - row) % num_stripes
++
++    def read_physical(physical_idx: int) -> bytes:
++        s = chunk.stripes[physical_idx]
++        s.fh.seek(s.offset + stripe_offset + row * chunk.stripe_length)
++        got = s.fh.read(length)
++        if len(got) != length:  # truncated device image: unavailable here, like a bad sector
++            raise OSError(f"short read on stripe {physical_idx}: wanted {length}, got {len(got)}")
++        return got
++
++    target_col = column_of(missing_idx)
++    if target_col >= data_stripes:
++        # Reads only ever target a logical data column, never P/Q directly
++        raise Error(f"Cannot reconstruct non-data stripe column {target_col} for chunk offset {chunk.offset:#x}")
++
++    # missing_idx itself must always be treated as unavailable here, regardless of whether its own
++    # stripe.fh happens to be None: a caller (e.g. ChunkStream.read_partial) may invoke this for a
++    # physical stripe that IS present but whose own read just failed for this one call (e.g. a real
++    # bad sector on an otherwise-intact disk) -- that stripe must still be excluded from
++    # `present_data` below (never read again here), or its failure would simply repeat, uncaught by
++    # anything except the exact same exception this call exists to recover from.
++    missing_physical = {p for p, s in enumerate(chunk.stripes) if s.fh is None}
++    missing_physical.add(missing_idx)
++    # Stripes that are present but known (from a probe) to fail at this span -- see _read_unit.
++    missing_physical |= set(extra_missing)
++    missing_cols = {column_of(p) for p in missing_physical}
++    missing_data_cols = sorted(c for c in missing_cols if c < data_stripes)
++    p_missing = data_stripes in missing_cols
++    q_missing = is_raid6 and (data_stripes + 1) in missing_cols
++
++    present_data = {
++        c: read_physical((row + c) % num_stripes) for c in range(data_stripes) if c not in missing_data_cols
++    }
++
++    if len(missing_data_cols) == 1:
++        missing_col = missing_data_cols[0]
++
++        if not p_missing:
++            # Single data disk lost, P survives: D_missing = P ^ (XOR of surviving data disks)
++            result = read_physical((row + data_stripes) % num_stripes)
++            for buf in present_data.values():
++                result = _xor(result, buf)
++            return result
++
++        if is_raid6 and not q_missing:
++            # Single data disk lost, only Q survives:
++            # Q = sum(g^c * D_c); D_missing = ginv(g^missing_col) * (Q ^ sum(g^c * D_c for surviving c))
++            acc = read_physical((row + data_stripes + 1) % num_stripes)
++            for c, buf in present_data.items():
++                acc = _xor(acc, _gf_mul_const(buf, _GF_EXP[c]))
++            return _gf_mul_const(acc, _gf_inv(_GF_EXP[missing_col]))
++
++        raise Error(
++            f"Cannot reconstruct chunk offset {chunk.offset:#x}: "
++            "missing data stripe with no surviving parity to reconstruct it from"
++        )
++
++    if len(missing_data_cols) == 2 and is_raid6 and not p_missing and not q_missing:
++        # Two data disks lost (RAID6 only), both P and Q survive: classic dual-erasure recovery.
++        # Reference: H. Peter Anvin, "The mathematics of RAID-6", section "Two Data Disks Missing".
++        x, y = missing_data_cols
++
++        pxy = read_physical((row + data_stripes) % num_stripes)
++        qxy = read_physical((row + data_stripes + 1) % num_stripes)
++        for c, buf in present_data.items():
++            pxy = _xor(pxy, buf)
++            qxy = _xor(qxy, _gf_mul_const(buf, _GF_EXP[c]))
++
++        gx = _GF_EXP[x]
++        gy = _GF_EXP[y]
++        dx = _gf_mul_const(_xor(qxy, _gf_mul_const(pxy, gy)), _gf_inv(gx ^ gy))
++        dy = _xor(dx, pxy)
++
++        return dx if target_col == x else dy
++
++    raise Error(f"Cannot reconstruct chunk offset {chunk.offset:#x}: too many missing stripes to recover")
++
++
++def _xor(a: bytes, b: bytes) -> bytes:
++    return (int.from_bytes(a, "little") ^ int.from_bytes(b, "little")).to_bytes(len(a), "little")
++
++
++# GF(2^8) tables for RAID6 Q parity, using the same field as Linux's raid6/ZFS's raidz2: the field defined by
++# the primitive polynomial x^8 + x^4 + x^3 + x^2 + 1 (0x11d), with primitive element/generator 2.
++# Reference: H. Peter Anvin, "The mathematics of RAID-6"; Linux kernel lib/raid6/.
++_GF_POLY = 0x11D
++_GF_EXP = [0] * 512
++_GF_LOG = [0] * 256
++
++
++def _init_gf_tables() -> None:
++    x = 1
++    for i in range(255):
++        _GF_EXP[i] = x
++        _GF_LOG[x] = i
++        x <<= 1
++        if x & 0x100:
++            x ^= _GF_POLY
++    for i in range(255, 512):
++        _GF_EXP[i] = _GF_EXP[i - 255]
++
++
++_init_gf_tables()
++
++
++def _gf_mul(a: int, b: int) -> int:
++    if a == 0 or b == 0:
++        return 0
++    return _GF_EXP[_GF_LOG[a] + _GF_LOG[b]]
++
++
++def _gf_inv(a: int) -> int:
++    return _GF_EXP[255 - _GF_LOG[a]]
++
++
++@cache
++def _gf_mul_table(c: int) -> bytes:
++    return bytes(_gf_mul(a, c) for a in range(256))
++
++
++def _gf_mul_const(buf: bytes, c: int) -> bytes:
++    """Multiply every byte in ``buf`` by the constant GF(2^8) element ``c``."""
++    if c == 0:
++        return b"\x00" * len(buf)
++    if c == 1:
++        return buf
++    return buf.translate(_gf_mul_table(c))
++
++
+ class Extent(NamedTuple):
+     compression: int
+     encryption: int
+diff --git a/tests/test_btrfs.py b/tests/test_btrfs.py
+index 69330bc..178bb9c 100644
+--- a/tests/test_btrfs.py
++++ b/tests/test_btrfs.py
+@@ -215,7 +215,8 @@ def test_btrfs_profiles_partial(fixture: str, request: pytest.FixtureRequest) ->
+             fs = Btrfs(fhs)
+ 
+     elif fixture in ("btrfs_profile_raid5", "btrfs_profile_raid6"):
+-        pass
++        fs = Btrfs(fhs)
++        assert_test_data(fs)
+ 
+     else:
+         fs = Btrfs(fhs)
+diff --git b/tests/test_missing_beyond_tolerance.py b/tests/test_missing_beyond_tolerance.py
+new file mode 100644
+index 0000000..53a7526
+--- /dev/null
++++ b/tests/test_missing_beyond_tolerance.py
+@@ -0,0 +1,178 @@
++"""Opening and reading a Btrfs filesystem with more missing devices than a chunk's profile tolerates.
++
++Synthetic, in-memory chunks with a known layout. The motivating case is Hilgert et al. 2018 s5.4:
++metadata RAID1 + data RAID0 on 3 devices, one device missing. The metadata survives, so the
++filesystem can be parsed, but every RAID0 stripe on the missing device has no other copy.
++
++Before this change there were two behaviours, both unwanted for a forensic reader:
++  * ChunkStream.add() raised for the RAID0 chunk, so the whole filesystem refused to open;
++  * had add() not raised, _read_stripe's generic ``stripe_idx += 1`` fallback would have read the
++    NEXT device's bytes at the same offset and returned them as the missing stripe's.
++"""
++
++from __future__ import annotations
++
++import io
++from types import SimpleNamespace
++from uuid import uuid4
++
++import pytest
++
++from dissect.btrfs.c_btrfs import BTRFS_BLOCK_GROUP
++from dissect.btrfs.exceptions import Error
++from dissect.btrfs.stream import Chunk, ChunkStream, Stripe
++
++SL = 64  # stripe length
++
++
++def _dev(tag: int, nbytes: int) -> io.BytesIO:
++    # every byte identifies (device, position), so a byte read from the wrong device is detectable
++    return io.BytesIO(bytes(((tag * 37) + i * 7 + (i // SL)) % 251 + 1 for i in range(nbytes)))
++
++
++def _raid0(n: int, rows: int, missing: set[int], beyond: bool) -> tuple[Chunk, list[io.BytesIO]]:
++    devs = [_dev(i, rows * SL) for i in range(n)]
++    stripes = [Stripe(None if i in missing else devs[i], 0, i + 1, uuid4()) for i in range(n)]
++    chunk = Chunk(0, rows * SL * n, SL, BTRFS_BLOCK_GROUP.DATA | BTRFS_BLOCK_GROUP.RAID0, n, 1, n, stripes, beyond)
++    return chunk, devs
++
++
++def _stream(*chunks: Chunk) -> ChunkStream:
++    s = ChunkStream.__new__(ChunkStream)
++    s.chunks = list(chunks)
++    s._chunk_offsets = [c.offset for c in chunks]
++    return s
++
++
++def _expected_raid0(devs: list[io.BytesIO], rows: int) -> bytes:
++    out = bytearray()
++    for r in range(rows):
++        for d in devs:
++            out += d.getvalue()[r * SL : (r + 1) * SL]
++    return bytes(out)
++
++
++def test_chunk_default_is_within_tolerance() -> None:
++    chunk, _ = _raid0(3, 2, set(), False)
++    assert chunk.beyond_tolerance is False
++
++
++def test_add_raises_by_default_and_accepts_when_allowed() -> None:
++    """ChunkStream.add() on a RAID0 chunk whose device 2 is absent."""
++    chunk_item = SimpleNamespace(
++        type=BTRFS_BLOCK_GROUP.DATA | BTRFS_BLOCK_GROUP.RAID0,
++        num_stripes=3,
++        sub_stripes=1,
++        length=3 * SL,
++        stripe_len=SL,
++        stripe=[SimpleNamespace(devid=d, offset=0, dev_uuid=uuid4().bytes) for d in (1, 2, 3)],
++    )
++    devices = {1: io.BytesIO(b"a" * SL), 3: io.BytesIO(b"c" * SL)}
++
++    stock = ChunkStream.__new__(ChunkStream)
++    stock.btrfs = SimpleNamespace(devices=devices)
++    stock.chunks, stock._chunk_offsets = [], []
++    with pytest.raises(Error, match="Missing stripe disk"):
++        stock.add(0, chunk_item)
++
++    allowed = ChunkStream.__new__(ChunkStream)
++    allowed.btrfs = SimpleNamespace(devices=devices, allow_missing_beyond_tolerance=True)
++    allowed.chunks, allowed._chunk_offsets = [], []
++    allowed.add(0, chunk_item)
++    (c,) = allowed.chunks
++    assert c.beyond_tolerance is True
++    assert [s.fh is None for s in c.stripes] == [False, True, False]
++
++
++def test_raid1_one_missing_is_not_beyond_tolerance() -> None:
++    chunk_item = SimpleNamespace(
++        type=BTRFS_BLOCK_GROUP.METADATA | BTRFS_BLOCK_GROUP.RAID1,
++        num_stripes=2,
++        sub_stripes=1,
++        length=SL,
++        stripe_len=SL,
++        stripe=[SimpleNamespace(devid=d, offset=0, dev_uuid=uuid4().bytes) for d in (2, 3)],
++    )
++    s = ChunkStream.__new__(ChunkStream)
++    s.btrfs = SimpleNamespace(devices={3: io.BytesIO(b"m" * SL)}, allow_missing_beyond_tolerance=True)
++    s.chunks, s._chunk_offsets = [], []
++    s.add(0, chunk_item)
++    assert s.chunks[0].beyond_tolerance is False
++
++
++@pytest.mark.parametrize("missing", [0, 1, 2])
++def test_raid0_read_partial_flags_exactly_the_missing_stripes(missing: int) -> None:
++    rows = 4
++    chunk, devs = _raid0(3, rows, {missing}, True)
++    truth = _expected_raid0(devs, rows)
++    pr = _stream(chunk).read_partial(0, len(truth))
++
++    expect_gaps = [(r * 3 * SL + missing * SL, SL) for r in range(rows)]
++    assert [(f.offset, f.length) for f in pr.failures] == expect_gaps
++    assert all(f"missing device {missing + 1}" in f.reason for f in pr.failures)
++    assert pr.recovered == []
++
++    in_gap = bytearray(len(truth))
++    for off, n in expect_gaps:
++        in_gap[off : off + n] = b"\x01" * n
++    for i, (got, want) in enumerate(zip(pr.data, truth, strict=True)):
++        if in_gap[i]:
++            assert got == 0
++        else:
++            assert got == want, f"byte {i} outside a failure range differs"
++
++
++def test_raid0_read_partial_unaligned_range() -> None:
++    rows = 3
++    chunk, devs = _raid0(3, rows, {1}, True)
++    truth = _expected_raid0(devs, rows)
++    off = SL // 2
++    n = 4 * SL + 5 - off  # starts mid-stripe 0 (row 0), ends 5 bytes into row 1's stripe 1
++    pr = _stream(chunk).read_partial(off, n)
++    assert [(f.offset, f.length) for f in pr.failures] == [(SL, SL), (4 * SL, 5)]
++    assert pr.data[: SL - off] == truth[off:SL]
++    assert pr.data[2 * SL - off : 4 * SL - off] == truth[2 * SL : 4 * SL]
++
++
++def test_raid0_plain_read_raises_instead_of_reading_the_next_device() -> None:
++    chunk, _ = _raid0(3, 2, {1}, True)
++    s = _stream(chunk)
++    assert s._read(0, SL) == chunk.stripes[0].fh.getvalue()[:SL]
++    with pytest.raises(Error, match="missing device 2"):
++        s._read(SL, SL)
++
++
++def test_raid1_beyond_tolerance_uses_a_surviving_copy_and_raises_when_none() -> None:
++    data = bytes(range(1, SL + 1)) * 2
++    ok = Chunk(
++        0,
++        2 * SL,
++        SL,
++        BTRFS_BLOCK_GROUP.DATA | BTRFS_BLOCK_GROUP.RAID1C3,
++        3,
++        1,
++        1,
++        [Stripe(None, 0, 1, uuid4()), Stripe(None, 0, 2, uuid4()), Stripe(io.BytesIO(data), 0, 3, uuid4())],
++        True,
++    )
++    assert _stream(ok).read_partial(0, 2 * SL).data == data
++
++    gone = ok._replace(stripes=[s._replace(fh=None) for s in ok.stripes])
++    pr = _stream(gone).read_partial(0, 2 * SL)
++    assert sum(f.length for f in pr.failures) == 2 * SL
++    assert all("No surviving copy" in f.reason for f in pr.failures)
++    assert pr.data == b"\x00" * (2 * SL)
++    with pytest.raises(Error, match="No surviving copy"):
++        _stream(gone)._read(0, SL)
++
++
++def test_within_tolerance_behaviour_unchanged() -> None:
++    """A RAID0 chunk with nothing missing reads exactly as before."""
++    rows = 2
++    chunk, devs = _raid0(3, rows, set(), False)
++    s = _stream(chunk)
++    truth = _expected_raid0(devs, rows)
++    assert s._read(0, len(truth)) == truth
++    pr = s.read_partial(0, len(truth))
++    assert pr.data == truth
++    assert pr.failures == []
+diff --git b/tests/test_mix_member_set.py b/tests/test_mix_member_set.py
+new file mode 100644
+index 0000000..6765b43
+--- /dev/null
++++ b/tests/test_mix_member_set.py
+@@ -0,0 +1,320 @@
++"""Member-set identity of ``Btrfs(fhs, configuration=None)``.
++
++Synthetic mixed member sets built from the RAID1 test fixture by patching only the 4096-byte primary
++superblock of in-memory copies (an overlay; the fixture is never written):
++
++* "array B" = the fixture with every dev_uuid in its superblocks replaced (dev_item.uuid and the
++  sys_chunk_array stripes), so A and B share the fsid but name different device sets;
++* duplicate devid at an older generation (newest must win), equal generation with different bytes
++  (refused), the same image twice, a foreign dev_uuid, an unparsable sys_chunk_array.
++
++The chunk-tree DEV_ITEM path (a device holding no SYSTEM chunk) needs a real array with
++``-m raid1`` on three devices; it uses the evaluation corpus ``c4_btrfs_raid5_m1/clean_realistic``
++(opened "rb", patched only in an overlay) and is skipped when that corpus is absent.
++"""
++
++from __future__ import annotations
++
++import gzip
++import hashlib
++import io
++import os
++import re
++from functools import cache
++from pathlib import Path
++
++import pytest
++
++from dissect.btrfs import Btrfs, MemberSetError
++from dissect.btrfs.c_btrfs import c_btrfs
++from dissect.btrfs.exceptions import Error
++from tests.test_btrfs import assert_test_data
++
++SB = c_btrfs.BTRFS_SUPER_INFO_OFFSET
++SB_SIZE = 4096
++GEN_OFF = 0x48
++DEV_ITEM_OFF = 0xC9
++DEV_UUID_OFF = DEV_ITEM_OFF + 0x42
++LABEL_OFF = 0x12B
++SYS_CHUNK_ARRAY_OFF = 0x32B
++
++CID_RE = re.compile(r"^btrfs:[0-9a-f]{32}/devset:[0-9a-f]{16}$")
++
++
++class Overlay(io.RawIOBase):
++    """Read-only view of ``base`` with byte ``patches`` ({offset: bytes}) laid over it."""
++
++    def __init__(self, base, patches: dict[int, bytes] | None = None):
++        self._base = base
++        self._patches = sorted((patches or {}).items())
++        base.seek(0, io.SEEK_END)
++        self._size = base.tell()
++        self._pos = 0
++
++    def readable(self) -> bool:
++        return True
++
++    def seekable(self) -> bool:
++        return True
++
++    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
++        if whence == io.SEEK_SET:
++            self._pos = offset
++        elif whence == io.SEEK_CUR:
++            self._pos += offset
++        else:
++            self._pos = self._size + offset
++        return self._pos
++
++    def tell(self) -> int:
++        return self._pos
++
++    def read(self, n: int = -1) -> bytes:
++        if n is None or n < 0:
++            n = self._size - self._pos
++        n = max(0, min(n, self._size - self._pos))
++        self._base.seek(self._pos)
++        buf = bytearray(self._base.read(n))
++        for off, data in self._patches:
++            lo, hi = max(off, self._pos), min(off + len(data), self._pos + len(buf))
++            if lo < hi:
++                buf[lo - self._pos : hi - self._pos] = data[lo - off : hi - off]
++        self._pos += len(buf)
++        return bytes(buf)
++
++
++@cache
++def _fixture(name: str) -> bytes:
++    with gzip.open(Path(__file__).parent / "_data" / name, "rb") as f:
++        return f.read()
++
++
++def _sb(raw: bytes) -> bytearray:
++    return bytearray(raw[SB : SB + SB_SIZE])
++
++
++def _member(name: str, edit=None) -> Overlay:
++    raw = _fixture(name)
++    sb = _sb(raw)
++    if edit is not None:
++        edit(sb)
++    return Overlay(io.BytesIO(raw), {SB: bytes(sb)})
++
++
++def _uuids(raw_sb: bytes) -> set[bytes]:
++    parsed = c_btrfs.btrfs_super_block(bytes(raw_sb))
++    out = {bytes(parsed.dev_item.uuid)}
++    buf = io.BytesIO(bytes(parsed.sys_chunk_array)[: parsed.sys_chunk_array_size])
++    while buf.tell() < parsed.sys_chunk_array_size:
++        c_btrfs.btrfs_disk_key(buf)
++        for stripe in c_btrfs.btrfs_chunk(buf).stripe:
++            out.add(bytes(stripe.dev_uuid))
++    return out
++
++
++RAID1 = ["btrfs-raid1-1.bin.gz", "btrfs-raid1-2.bin.gz"]
++
++
++def _all_uuids() -> set[bytes]:
++    out = set()
++    for name in RAID1:
++        out |= _uuids(_sb(_fixture(name)))
++    return out
++
++
++def _array_b_edit(sb: bytearray) -> None:
++    """Replace every dev_uuid of the array (in this superblock) by a derived one: a second array, same fsid."""
++    for old in _all_uuids():
++        new = hashlib.sha256(b"array-B" + old).digest()[:16]
++        start = 0
++        while (i := sb.find(old, start)) >= 0:
++            sb[i : i + 16] = new
++            start = i + 16
++
++
++def _set_generation(gen: int):
++    def edit(sb: bytearray) -> None:
++        sb[GEN_OFF : GEN_OFF + 8] = gen.to_bytes(8, "little")
++
++    return edit
++
++
++def _generation(name: str) -> int:
++    return int.from_bytes(_sb(_fixture(name))[GEN_OFF : GEN_OFF + 8], "little")
++
++
++def _dev_uuid(name: str) -> str:
++    return bytes(_sb(_fixture(name))[DEV_UUID_OFF : DEV_UUID_OFF + 16]).hex()
++
++
++def test_single_array_only_one() -> None:
++    fs = Btrfs([_member(n) for n in RAID1])
++    assert fs.configuration_selected_by == "only_one"
++    assert len(fs.configuration_ids) == 1
++    assert CID_RE.match(fs.selected_configuration_id)
++    assert fs.excluded_inputs == []
++    assert [m["input"] for m in fs.member_identity] == [0, 1]
++    assert [m["slot"] for m in fs.member_identity] == [1, 2]
++    assert all(m["configuration_id"] == fs.selected_configuration_id for m in fs.member_identity)
++    assert fs.member_verification == {0: "sys_chunk_array", 1: "sys_chunk_array"}
++    assert_test_data(fs)
++
++
++def test_configuration_id_definition() -> None:
++    fs = Btrfs([_member(n) for n in RAID1])
++    sb = c_btrfs.btrfs_super_block(bytes(_sb(_fixture(RAID1[0]))))
++    pairs = set()
++    buf = io.BytesIO(bytes(sb.sys_chunk_array)[: sb.sys_chunk_array_size])
++    while buf.tell() < sb.sys_chunk_array_size:
++        c_btrfs.btrfs_disk_key(buf)
++        for s in c_btrfs.btrfs_chunk(buf).stripe:
++            pairs.add(f"{s.devid}:{bytes(s.dev_uuid).hex()}")
++    digest = hashlib.sha256("\n".join(sorted(pairs)).encode()).hexdigest()[:16]
++    assert fs.selected_configuration_id == f"btrfs:{bytes(sb.fsid).hex()}/devset:{digest}"
++
++
++def test_same_fsid_two_devsets_refused() -> None:
++    fhs = [_member(n) for n in RAID1] + [_member(n, _array_b_edit) for n in RAID1]
++    with pytest.raises(MemberSetError) as exc:
++        Btrfs(fhs)
++    e = exc.value
++    assert isinstance(e, ValueError)
++    assert isinstance(e, Error)
++    ids = sorted({m["configuration_id"] for m in e.member_identity})
++    assert len(ids) == 2
++    assert ids[0].split("/")[0] == ids[1].split("/")[0]  # same fsid
++    assert e.reason == f"multiple_configurations(n=2: {ids[0]}, {ids[1]})"
++    assert str(e) == e.reason
++    assert e.configuration_ids == ids
++
++
++def test_caller_selects_configuration() -> None:
++    a = Btrfs([_member(n) for n in RAID1]).selected_configuration_id
++    fhs = [_member(n, _array_b_edit) for n in RAID1] + [_member(n) for n in RAID1]
++    fs = Btrfs(fhs, configuration=a)
++    assert fs.configuration_selected_by == "caller"
++    assert fs.selected_configuration_id == a
++    b = next(i for i in fs.configuration_ids if i != a)
++    assert fs.excluded_inputs == [[0, f"other_configuration({b})"], [1, f"other_configuration({b})"]]
++    assert fs.devices == {1: fhs[2], 2: fhs[3]}
++    assert_test_data(fs)
++
++
++def test_configuration_not_found() -> None:
++    fhs = [_member(n) for n in RAID1]
++    cid = Btrfs(fhs).selected_configuration_id
++    missing = "btrfs:" + "0" * 32 + "/devset:" + "0" * 16
++    with pytest.raises(MemberSetError) as exc:
++        Btrfs(fhs, configuration=missing)
++    assert exc.value.reason == f"configuration_not_found({missing}; present: {cid})"
++
++
++def test_substitute_member_from_other_array_refused() -> None:
++    # A minus member 2, plus B's member 2: B's member names B's device set -> two configurations.
++    fhs = [_member(RAID1[0]), _member(RAID1[1], _array_b_edit)]
++    with pytest.raises(MemberSetError, match=r"^multiple_configurations\(n=2: "):
++        Btrfs(fhs)
++
++
++@pytest.mark.parametrize("older_first", [True, False])
++def test_duplicate_devid_newest_generation_wins(older_first: bool) -> None:
++    gen = _generation(RAID1[1])
++    newer = _member(RAID1[1])
++    older = _member(RAID1[1], _set_generation(gen - 1))
++    fhs = [_member(RAID1[0]), older, newer] if older_first else [_member(RAID1[0]), newer, older]
++    fs = Btrfs(fhs)
++    old_i = 1 if older_first else 2
++    assert fs.excluded_inputs == [[old_i, f"superseded_duplicate(devid 2 generation {gen - 1} < {gen})"]]
++    assert fs.devices[2] is newer
++    assert fs.sb.generation == gen
++    assert_test_data(fs)
++
++
++def test_duplicate_devid_equal_generation_different_bytes_refused() -> None:
++    def relabel(sb: bytearray) -> None:
++        sb[LABEL_OFF] ^= 0x01
++
++    fhs = [_member(RAID1[0]), _member(RAID1[1]), _member(RAID1[1], relabel)]
++    with pytest.raises(MemberSetError) as exc:
++        Btrfs(fhs)
++    assert exc.value.reason == "slot_claimed_twice(devid 2: inputs 1, 2)"
++
++
++def test_same_image_twice_is_identical_duplicate() -> None:
++    fhs = [_member(RAID1[0]), _member(RAID1[1]), _member(RAID1[1])]
++    fs = Btrfs(fhs)
++    assert fs.excluded_inputs == [[2, "identical_duplicate(devid 2: input 2 == input 1)"]]
++    assert fs.devices[2] is fhs[1]
++
++
++def test_foreign_dev_uuid_excluded() -> None:
++    foreign = hashlib.sha256(b"foreign").digest()[:16]
++
++    def edit(sb: bytearray) -> None:
++        sb[DEV_UUID_OFF : DEV_UUID_OFF + 16] = foreign
++
++    fhs = [_member(RAID1[0]), _member(RAID1[1], edit)]
++    fs = Btrfs(fhs)  # RAID1 survives on member 1 alone
++    assert fs.excluded_inputs == [
++        [1, f"foreign_member(input 1: dev_uuid {foreign.hex()} != anchor {_dev_uuid(RAID1[1])})"]
++    ]
++    assert sorted(fs.devices) == [1]
++    assert_test_data(fs)
++
++
++def test_unparsable_sys_chunk_array_is_unlabeled() -> None:
++    def edit(sb: bytearray) -> None:
++        sb[SYS_CHUNK_ARRAY_OFF + 8] = 0x01  # first disk key's type byte: no longer CHUNK_ITEM
++
++    fhs = [_member(RAID1[0]), _member(RAID1[1], edit)]
++    fs = Btrfs(fhs)
++    assert fs.member_identity[1]["configuration_id"] is None
++    assert fs.excluded_inputs == [[1, "unlabeled_unplaced"]]
++    assert sorted(fs.devices) == [1]
++
++
++def test_invalid_magic_keeps_pre_existing_error() -> None:
++    def edit(sb: bytearray) -> None:
++        sb[0x40:0x48] = b"\x00" * 8
++
++    with pytest.raises(Error, match="Invalid btrfs superblock"):
++        Btrfs([_member(RAID1[0]), _member(RAID1[1], edit)])
++
++
++# --- chunk-tree DEV_ITEM path: a device that holds no SYSTEM chunk (real corpus, -m raid1 on 3 devices)
++
++CORPUS = Path(os.environ.get("RAID_CORPUS", "corpus"))
++M1 = CORPUS / "c4_btrfs_raid5_m1" / "clean_realistic"
++
++
++@pytest.fixture
++def m1_files():
++    paths = [M1 / f"disk{i}.raw" for i in range(3)]
++    if not all(p.exists() for p in paths):
++        pytest.skip(f"corpus not present: {M1}")
++    fhs = [p.open("rb") for p in paths]  # never writable
++    yield fhs
++    for f in fhs:
++        f.close()
++
++
++def test_member_without_system_chunk_verified_by_chunk_tree(m1_files) -> None:
++    fs = Btrfs(m1_files)
++    assert fs.excluded_inputs == []
++    assert fs.member_verification[0] == "chunk_tree_dev_item"
++    assert fs.member_verification[1] == fs.member_verification[2] == "sys_chunk_array"
++    assert sorted(fs.devices) == [1, 2, 3]
++
++
++def test_member_without_system_chunk_foreign_uuid_excluded(m1_files) -> None:
++    f0 = m1_files[0]
++    f0.seek(SB)
++    sb = bytearray(f0.read(SB_SIZE))
++    genuine = bytes(sb[DEV_UUID_OFF : DEV_UUID_OFF + 16]).hex()
++    foreign = hashlib.sha256(b"foreign-m1").digest()[:16]
++    sb[DEV_UUID_OFF : DEV_UUID_OFF + 16] = foreign
++    fhs = [Overlay(f0, {SB: bytes(sb)}), m1_files[1], m1_files[2]]
++    fs = Btrfs(fhs)
++    assert fs.excluded_inputs == [[0, f"foreign_member(input 0: dev_uuid {foreign.hex()} != anchor {genuine})"]]
++    assert sorted(fs.devices) == [2, 3]
++    assert not any(s.fh is fhs[0] for c in fs._logical_fh.chunks for s in c.stripes)
+diff --git b/tests/test_node_read_fallback.py b/tests/test_node_read_fallback.py
+new file mode 100644
+index 0000000..714eb22
+--- /dev/null
++++ b/tests/test_node_read_fallback.py
+@@ -0,0 +1,102 @@
++"""Tree nodes are read through ``read_partial`` (a port of the TSK reader's ``ChunkStream::read_strict``).
++
++Before, ``Btrfs._read_node`` used the all-or-nothing ``ChunkStream.read()``: a bad sector inside a
++tree node on a present RAID5/6 stripe raised ``OSError`` (no parity fallback), so the filesystem
++could not even be opened although the node was rebuildable. Now the node's bytes are served with
++the same per-stripe/per-sub-block fallbacks as file data, and a node with any unrecoverable byte
++raises ``MetadataError`` (also an ``OSError``) and is recorded in ``Btrfs.metadata_failures``:
++metadata is right or absent, never zero-filled.
++"""
++
++from __future__ import annotations
++
++import gzip
++import io
++from bisect import bisect_right
++
++import pytest
++
++from dissect.btrfs.btrfs import Btrfs
++from dissect.btrfs.exceptions import MetadataError
++from dissect.btrfs.stream import _get_stripe_read_info
++from tests.conftest import absolute_path
++
++
++class _Flaky(io.BytesIO):
++    """BytesIO whose reads overlapping any bad [start, end) raise OSError; ``bad`` may be changed later."""
++
++    def __init__(self, data: bytes):
++        super().__init__(data)
++        self.bad: list[tuple[int, int]] = []
++
++    def read(self, n: int = -1) -> bytes:
++        start = self.tell()
++        end = start + (n if n >= 0 else len(self.getbuffer()) - start)
++        for s, e in self.bad:
++            if s < end and e > start:
++                raise OSError(f"bad sector [{s}:{e})")
++        return super().read(n)
++
++
++def _images(name: str, n: int) -> list[bytes]:
++    return [gzip.open(absolute_path(f"_data/btrfs-{name}-{i + 1}.bin.gz")).read() for i in range(n)]
++
++
++def _walk(fs: Btrfs) -> dict[str, bytes]:
++    out = {}
++    for name, inode in fs.root.iterdir():
++        if inode.is_file():
++            out[name] = inode.open().read()
++    return out
++
++
++def _node_positions(fs: Btrfs, address: int) -> list[tuple[int, int]]:
++    """(devid, device offset) of the node's data stripe and of the same row on every other stripe."""
++    lfh = fs._logical_fh
++    chunk = lfh.chunks[bisect_right(lfh._chunk_offsets, address) - 1]
++    stripe_num, stripe_idx, stripe_offset, remaining = _get_stripe_read_info(chunk, address - chunk.offset)
++    assert remaining >= fs.node_size  # the node lies in one stripe unit
++    return [(s.devid, s.offset + stripe_offset + stripe_num * chunk.stripe_length) for s in chunk.stripes], (
++        chunk.stripes[stripe_idx % chunk.num_stripes].devid
++    )
++
++
++@pytest.mark.parametrize(("name", "n"), [("raid5", 2), ("raid6", 3)])
++def test_bad_sector_in_root_node_is_rebuilt_from_parity(name: str, n: int) -> None:
++    imgs = _images(name, n)
++    clean = Btrfs([io.BytesIO(b) for b in imgs])
++    expected = _walk(clean)
++    positions, data_devid = _node_positions(clean, clean.sb.root)
++
++    fhs = [_Flaky(b) for b in imgs]
++    devid_of = {i + 1: fhs[i] for i in range(n)}  # fixture member i carries devid i + 1
++    for devid, off in positions:
++        if devid == data_devid:
++            devid_of[devid].bad = [(off + 512, off + 1024)]  # one sector inside the root tree node
++    fs = Btrfs(fhs)  # earlier versions: OSError while opening (root tree read in __init__)
++    assert _walk(fs) == expected
++    assert fs.metadata_failures == []
++
++
++def test_unrecoverable_node_raises_metadata_error_and_is_recorded() -> None:
++    imgs = _images("raid5", 2)
++    fhs = [_Flaky(b) for b in imgs]
++    fs = Btrfs(fhs)
++    addr = fs.sb.root
++    positions, _ = _node_positions(fs, addr)
++    for devid, off in positions:  # the same sector on the data stripe AND on parity: not rebuildable
++        fhs[devid - 1].bad = [(off + 512, off + 1024)]
++    with pytest.raises(MetadataError) as exc:
++        fs._read_node(addr)
++    assert isinstance(exc.value, OSError)
++    assert exc.value.offset == addr and exc.value.length == fs.node_size
++    assert fs.metadata_failures == [(addr, fs.node_size, exc.value.reason)]
++
++
++def test_undamaged_node_bytes_equal_plain_read() -> None:
++    imgs = _images("raid6", 3)
++    fs = Btrfs([io.BytesIO(b) for b in imgs])
++    for addr in (fs.sb.root, fs.sb.chunk_root):
++        fs._logical_fh.seek(addr)
++        plain = fs._logical_fh.read(fs.node_size)
++        assert fs._read_node(addr) == plain
+diff --git b/tests/test_raid10_add.py b/tests/test_raid10_add.py
+new file mode 100644
+index 0000000..849a8da
+--- /dev/null
++++ b/tests/test_raid10_add.py
+@@ -0,0 +1,59 @@
++"""ChunkStream.add on a 4-device RAID10 chunk item with missing devices.
++
++Earlier versions refused a RAID10 chunk with more than one missing device at add time (whole open fails)
++unless allow_missing_beyond_tolerance was set. The reader now admits it: the per-mirror-group check is at read
++time, where a group that lost every copy is a listed failure and every other group is served.
++"""
++
++from __future__ import annotations
++
++import io
++from types import SimpleNamespace
++
++import pytest
++
++from dissect.btrfs.c_btrfs import BTRFS_BLOCK_GROUP
++from dissect.btrfs.exceptions import Error
++from dissect.btrfs.stream import ChunkStream
++
++STRIPE_LEN = 0x10000
++
++
++def _item(profile: BTRFS_BLOCK_GROUP, num_stripes: int, sub_stripes: int) -> SimpleNamespace:
++    stripes = [SimpleNamespace(devid=i + 1, offset=0, dev_uuid=bytes([i + 1]) * 16) for i in range(num_stripes)]
++    return SimpleNamespace(
++        length=num_stripes * STRIPE_LEN, stripe_len=STRIPE_LEN, type=profile | BTRFS_BLOCK_GROUP.DATA,
++        num_stripes=num_stripes, sub_stripes=sub_stripes, stripe=stripes,
++    )
++
++
++def _stream(present: set[int], allow: bool = False) -> ChunkStream:
++    fs = SimpleNamespace(devices={d: io.BytesIO(bytes(STRIPE_LEN)) for d in present},
++                         allow_missing_beyond_tolerance=allow)
++    return ChunkStream(fs)
++
++
++@pytest.mark.parametrize("present", [{2, 4}, {1, 3}, {2, 3}, {1, 4}])
++def test_raid10_two_missing_in_different_groups_is_admitted(present: set[int]) -> None:
++    s = _stream(present)
++    s.add(0, _item(BTRFS_BLOCK_GROUP.RAID10, 4, 2))
++    assert len(s.chunks) == 1
++    assert s.chunks[0].beyond_tolerance is False
++
++
++def test_raid10_dead_group_is_admitted_and_listed_at_read_time() -> None:
++    s = _stream({3, 4})  # devices 1 and 2 = mirror group 0, both gone
++    s.add(0, _item(BTRFS_BLOCK_GROUP.RAID10, 4, 2))
++    pr = s.read_partial(0, 2 * STRIPE_LEN)
++    assert [(f.offset, f.length) for f in pr.failures] == [(0, STRIPE_LEN)]  # group 0 listed, group 1 served
++
++
++def test_raid1_beyond_tolerance_still_refused_without_opt_in() -> None:
++    with pytest.raises(Error):
++        _stream({3}).add(0, _item(BTRFS_BLOCK_GROUP.RAID1, 3, 1))
++
++
++def test_raid1_beyond_tolerance_opt_in_marks_chunk() -> None:
++    s = _stream({3}, allow=True)
++    s.add(0, _item(BTRFS_BLOCK_GROUP.RAID1, 3, 1))
++    assert s.chunks[0].beyond_tolerance is True
+diff --git b/tests/test_raid10_mapping.py b/tests/test_raid10_mapping.py
+new file mode 100644
+index 0000000..1ce763c
+--- /dev/null
++++ b/tests/test_raid10_mapping.py
+@@ -0,0 +1,105 @@
++"""RAID10 chunk mapping against the kernel's __btrfs_map_block, on a synthetic 4-device chunk.
++
++The upstream RAID10 fixture has 2 devices (factor 1), where stripe k of a row and stripe
++k * sub_stripes coincide; with 4 devices they do not, and the old mapping served every second
++stripe of a row from the mirror copy of the first.
++"""
++
++from __future__ import annotations
++
++import io
++from uuid import UUID
++
++import pytest
++
++from dissect.btrfs.c_btrfs import BTRFS_BLOCK_GROUP
++from dissect.btrfs.exceptions import Error
++from dissect.btrfs.stream import Chunk, ChunkStream, Stripe, _get_stripe_read_info
++
++STRIPE_LEN = 0x10000
++ROWS = 3
++
++
++def _logical(n: int) -> bytes:
++    # every 64 KiB logical stripe carries its own index, so a wrong stripe is visible
++    return b"".join(i.to_bytes(4, "little") * (STRIPE_LEN // 4) for i in range(n))
++
++
++def _make_chunk(missing: set[int] = frozenset(), bad: dict[int, Exception] | None = None) -> tuple[Chunk, bytes]:
++    num_stripes, sub_stripes = 4, 2
++    factor = num_stripes // sub_stripes
++    data = _logical(ROWS * factor)
++    devs = [bytearray(ROWS * STRIPE_LEN) for _ in range(num_stripes)]
++    # kernel layout: logical stripe s -> row s // factor, mirror group s % factor, both copies
++    for s in range(ROWS * factor):
++        row, group = divmod(s, factor)
++        for copy in range(sub_stripes):
++            dev = group * sub_stripes + copy
++            devs[dev][row * STRIPE_LEN : (row + 1) * STRIPE_LEN] = data[s * STRIPE_LEN : (s + 1) * STRIPE_LEN]
++
++    class _Bad(io.BytesIO):
++        def read(self, n: int = -1) -> bytes:
++            raise OSError("bad sector")
++
++    stripes = []
++    for i, buf in enumerate(devs):
++        if i in missing:
++            fh = None
++        elif bad and i in bad:
++            fh = _Bad(bytes(buf))
++        else:
++            fh = io.BytesIO(bytes(buf))
++        stripes.append(Stripe(fh, 0, i + 1, UUID(int=i + 1)))
++    chunk = Chunk(0, len(data), STRIPE_LEN, BTRFS_BLOCK_GROUP.RAID10 | BTRFS_BLOCK_GROUP.DATA, 4, 2, 2, stripes)
++    return chunk, data
++
++
++def _stream(chunk: Chunk) -> ChunkStream:
++    s = ChunkStream(None)
++    s.chunks = [chunk]
++    s._chunk_offsets = [chunk.offset]
++    return s
++
++
++def test_raid10_stripe_index_is_group_times_sub_stripes() -> None:
++    chunk, _ = _make_chunk()
++    # logical stripe 1 is row 0 of mirror group 1, i.e. physical stripe 2 (not 1, its group-0 mirror)
++    assert _get_stripe_read_info(chunk, STRIPE_LEN)[:3] == (0, 2, 0)
++    assert _get_stripe_read_info(chunk, 3 * STRIPE_LEN + 5)[:3] == (1, 2, 5)
++    assert _get_stripe_read_info(chunk, 4 * STRIPE_LEN)[:3] == (2, 0, 0)
++
++
++@pytest.mark.parametrize("missing", [set(), {0}, {1}, {2}, {3}, {0, 2}, {0, 3}, {1, 2}, {1, 3}])
++def test_raid10_read_partial_any_copy_serves(missing: set[int]) -> None:
++    chunk, data = _make_chunk(missing)
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.failures == []
++    assert res.data == data
++
++
++@pytest.mark.parametrize(("missing", "dead_group"), [({0, 1}, 0), ({2, 3}, 1)])
++def test_raid10_dead_mirror_group_is_listed_not_served(missing: set[int], dead_group: int) -> None:
++    chunk, data = _make_chunk(missing)
++    res = _stream(chunk).read_partial(0, len(data))
++    dead = [(row * 2 + dead_group) * STRIPE_LEN for row in range(ROWS)]
++    assert sorted(f.offset for f in res.failures) == dead
++    assert all(f.length == STRIPE_LEN for f in res.failures)
++    for s in range(ROWS * 2):
++        piece = res.data[s * STRIPE_LEN : (s + 1) * STRIPE_LEN]
++        if s * STRIPE_LEN in dead:
++            assert piece == b"\x00" * STRIPE_LEN
++        else:
++            assert piece == data[s * STRIPE_LEN : (s + 1) * STRIPE_LEN]
++    with pytest.raises(Error):
++        _stream(chunk)._read(0, len(data))
++
++
++def test_raid10_unreadable_copy_falls_back_to_mirror() -> None:
++    chunk, data = _make_chunk(bad={2: OSError()})
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.failures == []
++    assert res.data == data
++
++    chunk, data = _make_chunk(missing={3}, bad={2: OSError()})
++    res = _stream(chunk).read_partial(0, len(data))
++    assert [f.offset for f in res.failures] == [(row * 2 + 1) * STRIPE_LEN for row in range(ROWS)]
+diff --git b/tests/test_raid56_heterogeneous_bad_sectors.py b/tests/test_raid56_heterogeneous_bad_sectors.py
+new file mode 100644
+index 0000000..3f6bae8
+--- /dev/null
++++ b/tests/test_raid56_heterogeneous_bad_sectors.py
+@@ -0,0 +1,105 @@
++"""Bad sectors on MORE devices than RAID5 tolerates, in different places.
++
++Against the real c4_btrfs_raid5 clean_bigfile fixture (skipped where absent): 2 of 3 devices carry
++bad sectors in every stripe row, never at the same offset. By device count and at stripe-unit
++(64 KiB) granularity that is past RAID5's tolerance of 1, but parity is position-wise, so every
++byte is recoverable -- and ``ChunkStream.read_partial`` must return all of it, and flag exactly
++the positions where two devices are bad at the same offset (the control).
++"""
++
++from __future__ import annotations
++
++import os
++import hashlib
++from bisect import bisect_right
++from pathlib import Path
++from typing import BinaryIO
++
++import pytest
++
++from dissect.btrfs.btrfs import Btrfs
++from dissect.btrfs.stream import _get_stripe_read_info
++
++CORPUS = Path(os.environ.get("RAID_CORPUS", "corpus"), "c4_btrfs_raid5/clean_bigfile")
++KiB = 1024
++
++
++class _FlakyFile:
++    def __init__(self, fh: BinaryIO, bad: list[tuple[int, int]]):
++        self._fh = fh
++        self._bad = bad
++
++    def seek(self, offset: int, whence: int = 0) -> int:
++        return self._fh.seek(offset, whence)
++
++    def tell(self) -> int:
++        return self._fh.tell()
++
++    def read(self, size: int = -1) -> bytes:
++        start = self._fh.tell()
++        end = start + size if size and size > 0 else start
++        for a, b in self._bad:
++            if start < b and end > a:
++                raise OSError(f"simulated bad sector: read [{start}:{end}) overlaps [{a}:{b})")
++        return self._fh.read(size)
++
++
++@pytest.fixture
++def ctx():
++    if not CORPUS.is_dir():
++        pytest.skip(f"real corpus not available (set RAID_CORPUS) at {CORPUS}")
++    fhs = [(CORPUS / f"disk{i}.raw").open("rb") for i in range(3)]
++    fs = Btrfs(fhs)
++    ext = fs.get("fixtures/bigfile.bin").extents()[0]
++    lfh = fs._logical_fh
++    logical = ext.disk_offset + ext.offset
++    chunk = lfh.chunks[bisect_right(lfh._chunk_offsets, logical) - 1]
++    row_width = chunk.stripe_length * chunk.data_stripes
++    row0, _, _, _ = _get_stripe_read_info(chunk, logical - chunk.offset)
++    assert (logical - chunk.offset) % row_width == 0
++    with (CORPUS / "bigfile.bin.groundtruth.bin").open("rb") as g:
++        gt = g.read(16 * row_width)
++    yield fs, chunk, logical, row0, row_width, gt
++    for fh in fhs:
++        fh.close()
++
++
++def _inject(chunk, row0, bad):
++    """bad: physical stripe index -> [(local_row, pos, length)]."""
++    for p, spans in bad.items():
++        s = chunk.stripes[p]
++        ranges = [(s.offset + (row0 + r) * chunk.stripe_length + pos,
++                   s.offset + (row0 + r) * chunk.stripe_length + pos + ln) for r, pos, ln in spans]
++        chunk.stripes[p] = s._replace(fh=_FlakyFile(s.fh, ranges))
++
++
++def test_two_devices_bad_in_every_row_at_disjoint_offsets_recovers_everything(ctx) -> None:
++    fs, chunk, logical, row0, row_width, gt = ctx
++    n_rows = 16
++    _inject(chunk, row0, {
++        0: [(r, 0, 16 * KiB) for r in range(n_rows)],
++        1: [(r, 32 * KiB, 4 * KiB) for r in range(n_rows)] + [(r, 60 * KiB, 4 * KiB) for r in range(n_rows)],
++    })
++    res = fs._logical_fh.read_partial(logical, n_rows * row_width)
++    assert res.failures == []
++    assert hashlib.sha256(res.data).digest() == hashlib.sha256(gt[: n_rows * row_width]).digest()
++
++
++def test_same_offset_on_two_devices_flags_exactly_the_data_positions(ctx) -> None:
++    fs, chunk, logical, row0, row_width, gt = ctx
++    n_rows = 8
++    _inject(chunk, row0, {0: [(5, 20 * KiB, 8 * KiB), (2, 0, 4 * KiB)], 1: [(5, 20 * KiB, 8 * KiB)]})
++    res = fs._logical_fh.read_partial(logical, n_rows * row_width)
++    expected = []
++    for col in range(chunk.data_stripes):
++        coff = logical - chunk.offset + 5 * row_width + col * chunk.stripe_length
++        _, stripe_idx, _, _ = _get_stripe_read_info(chunk, coff)
++        if stripe_idx % chunk.num_stripes in (0, 1):
++            expected.append((logical + 5 * row_width + col * chunk.stripe_length + 20 * KiB, 8 * KiB))
++    assert expected
++    assert sorted((f.offset, f.length) for f in res.failures) == sorted(expected)
++    patched = bytearray(res.data)
++    for off, ln in expected:
++        rel = off - logical
++        patched[rel : rel + ln] = gt[rel : rel + ln]
++    assert bytes(patched) == gt[: n_rows * row_width]
+diff --git b/tests/test_raid56_heterogeneous_real_corpus.py b/tests/test_raid56_heterogeneous_real_corpus.py
+new file mode 100644
+index 0000000..63fe270
+--- /dev/null
++++ b/tests/test_raid56_heterogeneous_real_corpus.py
+@@ -0,0 +1,516 @@
++"""Real-corpus test for heterogeneous per-row damage within a *single* ``ChunkStream._read()`` call.
++
++``tests/test_raid56_recovery.py`` already exercises per-row parity ROTATION correctly (the same
++physical device lands on a data column in some rows and on P/Q in others), but every one of its
++synthetic chunks holds a single, fixed SET of missing physical devices for the whole chunk -- so
++the missing-device COUNT is identical for every row of a given test. That's a faithful model of a
++"whole disk is gone" fault, but not of a more heterogeneous real-world case: e.g. one disk fails
++outright while, independently, a *different* portion of the array's row-space is additionally
++unreadable (for however long that overlap lasts), giving some rows 1 missing device (RAID5's
++tolerated count) and others 2 (beyond it) -- in the very same contiguous byte range.
++
++This module builds that scenario against the real ``c4_btrfs_raid5``/``clean_bigfile`` corpus
++fixture (see testbed/raidcorpusgen/build_clean_bigfile.py in the evaluation repository): a real,
++non-tiled ~64MiB file on a real 3-disk mkfs.btrfs RAID5 array, with a byte-exact ground-truth
++reference captured before any degradation. Real chunk-tree geometry (also cross-checked against
++that fixture's own ``btrfs_chunk_dump.txt``): ``stripe_length=65536``, ``num_stripes=3``
++(``data_stripes=2`` + 1 parity), for a RAID5 profile that tolerates exactly 1 missing physical
++device per row.
++
++Technique: ``dissect.btrfs.stream._read_stripe`` computes each physical device's real byte offset
++as ``stripe.offset + stripe_offset + stripe_num * stripe_length``, where ``stripe_num`` is the row
++index *relative to that chunk's own ``.offset``*. That means several independent ``Chunk``
++NamedTuples -- each with its own (consecutive, non-overlapping) synthetic ``.offset`` handed to
++one ``ChunkStream``, but each with its per-stripe ``.offset`` shifted by its OWN real starting row
++-- can be stitched into a single stream that reproduces the exact real on-disk bytes for
++*different real rows*, while independently choosing which physical device(s) are "missing" (``fh
++= None``) for each such sub-range. This lets one ``_read()`` call span row ranges with genuinely
++different missing-device counts, without needing any fixture beyond the real corpus disks
++themselves.
++"""
++
++from __future__ import annotations
++
++import os
++from pathlib import Path
++from typing import TYPE_CHECKING, BinaryIO, NamedTuple
++
++import pytest
++
++from dissect.btrfs.btrfs import Btrfs
++from dissect.btrfs.c_btrfs import BTRFS_BLOCK_GROUP
++from dissect.btrfs.exceptions import Error
++from dissect.btrfs.stream import Chunk, ChunkStream, Stripe
++
++if TYPE_CHECKING:
++    from dissect.btrfs.stream import PartialRead, UnrecoverableRange
++
++CORPUS_ROOT = Path(os.environ.get("RAID_CORPUS", "corpus"), "c4_btrfs_raid5/clean_bigfile")
++BIGFILE_PATH_IN_FS = "fixtures/bigfile.bin"
++
++# Rows-per-range for the 4 heterogeneous sub-ranges stitched into one read. Kept well within the
++# 338 full rows available in the fixture's first real extent (see module-scoped fixture below),
++# and well beyond a handful of rows, to be a genuine "many stripe rows" span, not a corner case.
++ROWS_PER_RANGE = 60
++
++
++def _require_corpus() -> None:
++    if not CORPUS_ROOT.is_dir():
++        pytest.skip(f"real corpus not available (set RAID_CORPUS) at {CORPUS_ROOT}")
++
++
++class RealBigfileContext(NamedTuple):
++    real_chunk: Chunk
++    row_width: int  # bytes per full stripe row (stripe_length * data_stripes)
++    row0: int  # first real row (relative to real_chunk.offset) covered by the file's first extent
++    groundtruth_path: Path
++    fhs: list[BinaryIO]
++
++
++@pytest.fixture(scope="module")
++def real_bigfile() -> RealBigfileContext:
++    _require_corpus()
++
++    disk_paths = [CORPUS_ROOT / f"disk{i}.raw" for i in range(3)]
++    for p in disk_paths:
++        if not p.is_file():
++            pytest.skip(f"Missing expected corpus fixture: {p}")
++
++    groundtruth_path = CORPUS_ROOT / "bigfile.bin.groundtruth.bin"
++    if not groundtruth_path.is_file():
++        pytest.skip(f"Missing expected ground-truth fixture: {groundtruth_path}")
++
++    fhs = [p.open("rb") for p in disk_paths]
++    fs = Btrfs(fhs)
++
++    inode = fs.get(BIGFILE_PATH_IN_FS)
++    extents = inode.extents()
++    if not extents:
++        pytest.skip(f"{BIGFILE_PATH_IN_FS} has no on-disk extents in this corpus build")
++
++    # Use the file's first extent: real content starts at file offset 0 there, so file offsets
++    # map 1:1 onto ground-truth bytes without needing to stitch extents together.
++    first_extent = extents[0]
++    assert first_extent.compression == 0, "test assumes an uncompressed extent (matches how the fixture was written)"
++
++    real_chunk = next(
++        c
++        for c in fs._logical_fh.chunks
++        if c.type & BTRFS_BLOCK_GROUP.DATA and c.offset <= first_extent.disk_offset < c.offset + c.length
++    )
++    row_width = real_chunk.stripe_length * real_chunk.data_stripes
++
++    rel = first_extent.disk_offset - real_chunk.offset
++    assert rel % row_width == 0, f"extent start {first_extent.disk_offset:#x} is not stripe-row-aligned"
++    row0 = rel // row_width
++
++    rows_available = first_extent.length // row_width
++    needed = 4 * ROWS_PER_RANGE
++    if rows_available < needed:
++        pytest.skip(
++            f"first extent only spans {rows_available} full stripe rows, need {needed} -- "
++            "corpus fixture may have been rebuilt with different geometry"
++        )
++
++    return RealBigfileContext(
++        real_chunk=real_chunk, row_width=row_width, row0=row0, groundtruth_path=groundtruth_path, fhs=fhs
++    )
++
++
++def _shifted_stripe(stripe: Stripe, row_shift: int, stripe_length: int, missing: bool) -> Stripe:
++    """A copy of a real ``Stripe`` whose per-device base ``.offset`` is shifted by ``row_shift`` real
++    rows, so that a *synthetic* sub-chunk starting at local row 0 reads the real bytes of real row
++    ``row_shift``. If ``missing``, ``fh`` is set to ``None`` (simulating that physical device being
++    unreadable for this sub-range) exactly like ``test_raid56_recovery.py``'s ``_drop_devices``.
++    """
++    return Stripe(
++        fh=None if missing else stripe.fh,
++        offset=stripe.offset + row_shift * stripe_length,
++        devid=stripe.devid,
++        dev_uuid=stripe.dev_uuid,
++    )
++
++
++def _make_range_chunk(
++    ctx: RealBigfileContext, synthetic_offset: int, row_shift: int, nrows: int, missing_physical: set[int]
++) -> Chunk:
++    """Build one synthetic ``Chunk`` covering ``nrows`` real rows starting at real row
++    ``ctx.row0 + row_shift``, reusing the real corpus's own file handles/geometry, with the given
++    physical stripe indices marked missing for this range only.
++    """
++    real = ctx.real_chunk
++    stripes = [
++        _shifted_stripe(s, ctx.row0 + row_shift, real.stripe_length, missing=(i in missing_physical))
++        for i, s in enumerate(real.stripes)
++    ]
++    return Chunk(
++        offset=synthetic_offset,
++        length=nrows * ctx.row_width,
++        stripe_length=real.stripe_length,
++        type=real.type,
++        num_stripes=real.num_stripes,
++        sub_stripes=real.sub_stripes,
++        data_stripes=real.data_stripes,
++        stripes=stripes,
++    )
++
++
++def _make_stream(chunks: list[Chunk]) -> ChunkStream:
++    stream = ChunkStream.__new__(ChunkStream)
++    stream.chunks = chunks
++    stream._chunk_offsets = [c.offset for c in chunks]
++    return stream
++
++
++def _ground_truth_slice(ctx: RealBigfileContext, file_offset: int, length: int) -> bytes:
++    with ctx.groundtruth_path.open("rb") as f:
++        f.seek(file_offset)
++        return f.read(length)
++
++
++@pytest.fixture(scope="module")
++def heterogeneous_stream(real_bigfile: RealBigfileContext) -> ChunkStream:
++    """One ``ChunkStream`` spanning 4 consecutive 60-row ranges of the SAME real chunk, with heterogeneous
++    missing-device counts.
++
++      Range A (rows [0, 60)):    0 missing  -- untouched, real baseline.
++      Range B (rows [60, 120)):  1 missing (physical stripe 0)  -- in RAID5's tolerance.
++      Range C (rows [120, 180)): 2 missing (physical stripes 0 and 1) -- beyond RAID5's tolerance.
++      Range D (rows [180, 240)): 1 missing (physical stripe 2, a *different* device than range B)
++                                 -- back in tolerance, and exercises that a distinct device can be
++                                 the missing one without needing a fresh chunk-level setup.
++
++    Synthetic offsets are 0, 60*row_width, 120*row_width, 180*row_width -- i.e. contiguous, so a
++    single ``_read()`` call across all 4 ranges is possible.
++    """
++    rw = real_bigfile.row_width
++    ranges = [
++        (0 * ROWS_PER_RANGE * rw, 0 * ROWS_PER_RANGE, set()),
++        (1 * ROWS_PER_RANGE * rw, 1 * ROWS_PER_RANGE, {0}),
++        (2 * ROWS_PER_RANGE * rw, 2 * ROWS_PER_RANGE, {0, 1}),
++        (3 * ROWS_PER_RANGE * rw, 3 * ROWS_PER_RANGE, {2}),
++    ]
++    chunks = [_make_range_chunk(real_bigfile, off, shift, ROWS_PER_RANGE, missing) for off, shift, missing in ranges]
++    return _make_stream(chunks)
++
++
++# --- (a): in-tolerance ranges read back byte-exact-correct, in isolation --- #
++
++
++def test_range_a_zero_missing_matches_ground_truth(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    rw = real_bigfile.row_width
++    result = heterogeneous_stream._read(0, ROWS_PER_RANGE * rw)
++    assert result == _ground_truth_slice(real_bigfile, 0, ROWS_PER_RANGE * rw)
++
++
++def test_range_b_one_missing_matches_ground_truth(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    rw = real_bigfile.row_width
++    offset = 1 * ROWS_PER_RANGE * rw
++    result = heterogeneous_stream._read(offset, ROWS_PER_RANGE * rw)
++    assert result == _ground_truth_slice(real_bigfile, offset, ROWS_PER_RANGE * rw)
++
++
++def test_range_d_one_missing_different_device_matches_ground_truth(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    rw = real_bigfile.row_width
++    offset = 3 * ROWS_PER_RANGE * rw
++    result = heterogeneous_stream._read(offset, ROWS_PER_RANGE * rw)
++    assert result == _ground_truth_slice(real_bigfile, offset, ROWS_PER_RANGE * rw)
++
++
++def test_ranges_a_and_b_together_in_one_read_match_ground_truth(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    """Two in-tolerance ranges, crossing a synthetic chunk boundary, in ONE _read() call."""
++    rw = real_bigfile.row_width
++    result = heterogeneous_stream._read(0, 2 * ROWS_PER_RANGE * rw)
++    assert result == _ground_truth_slice(real_bigfile, 0, 2 * ROWS_PER_RANGE * rw)
++
++
++# --- (b): the beyond-tolerance range is flagged, not silently blended --- #
++
++
++def test_range_c_two_missing_raises_and_does_not_return_wrong_bytes(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    rw = real_bigfile.row_width
++    offset = 2 * ROWS_PER_RANGE * rw
++    expected = _ground_truth_slice(real_bigfile, offset, ROWS_PER_RANGE * rw)
++
++    with pytest.raises(Error) as excinfo:
++        heterogeneous_stream._read(offset, ROWS_PER_RANGE * rw)
++
++    # Currently a bare `Error` -- there is no dedicated exception subtype (e.g. an
++    # "InsufficientRedundancyError") that would let a caller distinguish "unrecoverable data
++    # loss" from any other internal Error. Documented here as a real, current limitation rather
++    # than assumed: if a future change introduces a dedicated subclass, this assertion is the one
++    # that should start failing and be updated.
++    assert type(excinfo.value) is Error
++
++    # It is not possible to *also* get `expected` back from this same call (it raised), which is
++    # exactly the point of this test: confirm there is no silent wrong-bytes return. Kept as an
++    # explicit statement of the property being defended, not just an implicit assumption of what
++    # pytest.raises checked.
++    assert expected  # (ground truth for the missing range does exist and is non-trivial)
++
++
++def test_full_heterogeneous_span_raises_and_loses_the_good_ranges_too(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    """The key finding this module exists to surface: a SINGLE `_read()` call spanning
++    range A (0 missing) through range D (1 missing) -- i.e. good, in-tolerance, BAD, in-tolerance
++    -- raises `Error` for the whole call, discarding the already-correctly-reconstructed bytes for
++    ranges A and B rather than returning them alongside a flagged/partial result for range C. This
++    confirms the docstring's "rather than ... failing the whole read" alternative is NOT what
++    happens today: the current behavior is exactly "failing the whole read", for the entire
++    4-range span, even though 3 of the 4 ranges are individually fully recoverable (as the tests
++    above demonstrate in isolation).
++    """
++    rw = real_bigfile.row_width
++    with pytest.raises(Error):
++        heterogeneous_stream._read(0, 4 * ROWS_PER_RANGE * rw)
++
++    # Same all-or-nothing behavior even when the bad range is in the middle with a good range
++    # only on ONE side, not both -- rules out "it happens to work when the good data is first".
++    with pytest.raises(Error):
++        heterogeneous_stream._read(1 * ROWS_PER_RANGE * rw, 3 * ROWS_PER_RANGE * rw)
++
++
++def test_read_partial_healthy_range_is_verdict_normal(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    """Range A (0 missing devices, no flakiness) via `read_partial` reports `verdict == "normal"`
++    and an empty `.recovered` -- the plain direct-read path never populates `.recovered`.
++    """
++    rw = real_bigfile.row_width
++    result = heterogeneous_stream.read_partial(0, ROWS_PER_RANGE * rw)
++    assert not result.failures
++    assert not result.recovered
++    assert result.verdict == "normal"
++    assert result.data == _ground_truth_slice(real_bigfile, 0, ROWS_PER_RANGE * rw)
++
++
++# --- (c): read_partial closes the gap the tests above document --- #
++
++
++def _assert_no_unflagged_wrong_bytes(
++    real_bigfile: RealBigfileContext, result: PartialRead, region_start: int, region_end: int, read_start: int
++) -> list[UnrecoverableRange]:
++    """Patch ``result``'s flagged failures within ``[region_start, region_end)`` back in with real
++    ground-truth bytes, then confirm what's left already matched -- i.e. confirm read_partial never
++    silently returned wrong bytes for this region without flagging them in ``.failures`` (the
++    invariant read_partial's docstring actually promises for a region it can't fully recover,
++    mirroring dissect.volume's own analogous check for its RAID6 "genuine mix" region).
++    """
++    region_failures = [f for f in result.failures if region_start <= f.offset < region_end]
++    patched = bytearray(result.data[region_start - read_start : region_end - read_start])
++    for f in region_failures:
++        rel = f.offset - region_start
++        patched[rel : rel + f.length] = _ground_truth_slice(real_bigfile, f.offset, f.length)
++    assert bytes(patched) == _ground_truth_slice(real_bigfile, region_start, region_end - region_start), (
++        f"region [{region_start}:{region_end}) returned bytes that were wrong WITHOUT being flagged in "
++        ".failures -- that would be the silent-corruption failure mode read_partial exists to prevent"
++    )
++    return region_failures
++
++
++def test_read_partial_recovers_good_ranges_and_flags_bad_range_across_full_span(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    """The direct read_partial counterpart to
++    test_full_heterogeneous_span_raises_and_loses_the_good_ranges_too: the SAME single-call,
++    4-range span (A: 0 missing, B: 1 missing, C: 2 missing -- beyond RAID5's tolerance, D: 1
++    missing again), but via read_partial instead of _read -- ranges A, B and D must come back
++    byte-exact against the real ground truth, and .failures must be confined to range C.
++
++    Range C itself turns out to be a genuine MIX, not a uniform total loss (investigated directly
++    rather than assumed): RAID5's per-row parity rotation, intersected with which 2 PHYSICAL
++    devices are permanently gone here, means some (row, column) reads land on the one physical
++    device that's still present (direct read, no reconstruction needed at all), while others need
++    reconstruction that itself needs the row's own (also-missing) parity device and genuinely
++    fails. This mirrors the same "deeper dispatch gap" dissect.volume's own RAID6
++    read_partial test found and documented for its analogous region -- so range C is asserted
++    against the weaker, still-meaningful invariant read_partial's docstring actually promises (no
++    wrong bytes are ever returned unflagged), not 100% recovery, and is confirmed to contain both
++    at least one success and at least one failure.
++    """
++    rw = real_bigfile.row_width
++    a = (0 * ROWS_PER_RANGE * rw, 1 * ROWS_PER_RANGE * rw)
++    b = (1 * ROWS_PER_RANGE * rw, 2 * ROWS_PER_RANGE * rw)
++    c = (2 * ROWS_PER_RANGE * rw, 3 * ROWS_PER_RANGE * rw)
++    d = (3 * ROWS_PER_RANGE * rw, 4 * ROWS_PER_RANGE * rw)
++
++    result = heterogeneous_stream.read_partial(0, 4 * ROWS_PER_RANGE * rw)
++    assert len(result.data) == 4 * ROWS_PER_RANGE * rw
++
++    for start, end in (a, b, d):
++        assert result.data[start:end] == _ground_truth_slice(real_bigfile, start, end - start), (
++            f"region [{start}:{end}) did not decode byte-exact"
++        )
++
++    assert len(result.failures) == len([f for f in result.failures if c[0] <= f.offset < c[1]]), (
++        "a failure was reported outside range C -- it should have leaked into a region asserted "
++        "clean above, which would itself be the more serious bug"
++    )
++
++    c_failures = _assert_no_unflagged_wrong_bytes(real_bigfile, result, c[0], c[1], read_start=0)
++    assert c_failures, "expected at least one failure within range C"
++    assert sum(f.length for f in c_failures) < (c[1] - c[0]), (
++        "expected read_partial to still recover part of range C, not lose all of it"
++    )
++    assert result.verdict == "partial"
++
++
++def test_read_partial_middle_bad_range_with_good_only_on_one_side(
++    real_bigfile: RealBigfileContext, heterogeneous_stream: ChunkStream
++) -> None:
++    """The read_partial counterpart to test_full_heterogeneous_span_raises_and_loses_the_good_ranges_too's
++    second call: B+C+D only (no A) -- confirms the same behavior holds without a large good region
++    preceding C, not just when a lot of good data happens to come first.
++    """
++    rw = real_bigfile.row_width
++    read_start = 1 * ROWS_PER_RANGE * rw
++    read_len = 3 * ROWS_PER_RANGE * rw
++    b = (1 * ROWS_PER_RANGE * rw, 2 * ROWS_PER_RANGE * rw)
++    c = (2 * ROWS_PER_RANGE * rw, 3 * ROWS_PER_RANGE * rw)
++    d = (3 * ROWS_PER_RANGE * rw, 4 * ROWS_PER_RANGE * rw)
++
++    result = heterogeneous_stream.read_partial(read_start, read_len)
++    assert len(result.data) == read_len
++
++    for start, end in (b, d):
++        assert result.data[start - read_start : end - read_start] == _ground_truth_slice(
++            real_bigfile, start, end - start
++        ), f"region [{start}:{end}) did not decode byte-exact"
++
++    assert len(result.failures) == len([f for f in result.failures if c[0] <= f.offset < c[1]]), (
++        "a failure was reported outside range C"
++    )
++
++    c_failures = _assert_no_unflagged_wrong_bytes(real_bigfile, result, c[0], c[1], read_start=read_start)
++    assert c_failures, "expected at least one failure within range C"
++    assert sum(f.length for f in c_failures) < (c[1] - c[0]), (
++        "expected read_partial to still recover part of range C, not lose all of it"
++    )
++    assert result.verdict == "partial"
++
++
++# --- (d): the present-but-OSError fallback, distinct from formally-missing --- #
++
++
++class _FlakyFile:
++    """Wrap a real, seekable binary file so reads overlapping ``bad_ranges`` raise ``OSError``.
++
++    ``bad_ranges`` are absolute byte offsets into the *underlying file* -- exactly what
++    ``_read_stripe``/``_reconstruct_raid56`` seek to (``s.offset + stripe_offset + row *
++    stripe_length``) before reading -- same convention as ``dissect.volume``'s own ``_FlakyFile``
++    in that sibling package's ``tests/raid/test_heterogeneous_damage.py``.
++
++    Models a physical stripe that is present, correctly sized, and otherwise fully healthy --
++    except for a localized unreadable region (e.g. a real bad sector) -- as opposed to setting
++    ``fh = None`` (this module's other tests), which always removes a physical stripe in its
++    entirety. ``_read_stripe`` only reconstructs when ``stripe.fh is None``, so this exercises a
++    genuinely different code path: only ``ChunkStream.read_partial``'s dedicated fallback (not
++    ``_read``/``_read_stripe`` on their own) retries via ``_reconstruct_raid56`` for this case.
++    """
++
++    def __init__(self, fh: BinaryIO, bad_ranges: list[tuple[int, int]]):
++        self._fh = fh
++        self._bad_ranges = bad_ranges
++
++    def seek(self, offset: int, whence: int = 0) -> int:
++        return self._fh.seek(offset, whence)
++
++    def tell(self) -> int:
++        return self._fh.tell()
++
++    def read(self, size: int = -1) -> bytes:
++        start = self._fh.tell()
++        end = start + size if size and size > 0 else start
++        for bad_start, bad_end in self._bad_ranges:
++            if start < bad_end and end > bad_start:
++                raise OSError(f"simulated bad sector: read [{start}:{end}) overlaps [{bad_start}:{bad_end})")
++        return self._fh.read(size)
++
++
++# Rows [240, 260) of the real chunk -- past the 240 rows (0-239) heterogeneous_stream's 4 ranges
++# already use above, well within the fixture's 338 available real rows.
++_FLAKY_CHUNK_ROW_SHIFT = 4 * ROWS_PER_RANGE
++_FLAKY_CHUNK_NROWS = 20
++_FLAKY_LOCAL_ROWS = (5, 15)  # local rows [5, 15) of this 20-row chunk are flaky, on ONE physical device
++_FLAKY_PHYSICAL = 0
++
++
++def test_read_partial_recovers_present_but_flaky_stripe_via_reconstruction(real_bigfile: RealBigfileContext) -> None:
++    """A physical stripe that is formally PRESENT (``fh`` is a real, valid file) but whose reads
++    raise ``OSError`` for a specific real row range: unlike this module's other tests (which
++    remove a physical stripe entirely via ``fh = None``), ``_read_stripe`` never reconstructs for
++    this case on its own -- only ``read_partial``'s dedicated fallback (see its docstring) does,
++    retrying via ``_reconstruct_raid56`` as if the stripe were absent for just this one read.
++
++    Also confirms the fix this test surfaced was needed: ``_reconstruct_raid56`` itself derives
++    "missing" purely from ``stripe.fh is None``, so without explicitly folding the caller's
++    ``missing_idx`` into that set too, it would try to read the very stripe that just failed AGAIN
++    (as an ordinary "present" data column) while reconstructing -- repeating the same failure
++    instead of recovering. See the fix at ``missing_physical.add(missing_idx)`` in that function.
++    """
++    real = real_bigfile.real_chunk
++    absolute_row = real_bigfile.row0 + _FLAKY_CHUNK_ROW_SHIFT
++
++    stripes = []
++    for i, s in enumerate(real.stripes):
++        shifted = _shifted_stripe(s, absolute_row, real.stripe_length, missing=False)
++        if i == _FLAKY_PHYSICAL:
++            bad_start_local, bad_end_local = _FLAKY_LOCAL_ROWS
++            bad_start = shifted.offset + bad_start_local * real.stripe_length
++            bad_end = shifted.offset + bad_end_local * real.stripe_length
++            shifted = shifted._replace(fh=_FlakyFile(shifted.fh, [(bad_start, bad_end)]))
++        stripes.append(shifted)
++
++    chunk = Chunk(
++        offset=0,
++        length=_FLAKY_CHUNK_NROWS * real_bigfile.row_width,
++        stripe_length=real.stripe_length,
++        type=real.type,
++        num_stripes=real.num_stripes,
++        sub_stripes=real.sub_stripes,
++        data_stripes=real.data_stripes,
++        stripes=stripes,
++    )
++
++    # File-relative offset (row0 is the file's own start row -- see other tests in this module,
++    # which pass row-count*row_width directly as the ground-truth file offset), NOT the chunk's
++    # absolute row number.
++    file_offset = _FLAKY_CHUNK_ROW_SHIFT * real_bigfile.row_width
++    read_len = _FLAKY_CHUNK_NROWS * real_bigfile.row_width
++
++    result = _make_stream([chunk]).read_partial(0, read_len)
++    assert len(result.data) == read_len
++    assert not result.failures, "expected full recovery via reconstruction -- the flaky stripe is formally present"
++    assert result.data == _ground_truth_slice(real_bigfile, file_offset, read_len)
++
++    # `verdict` and `.recovered`: the flaky stripe is only ever actually dispatched (and thus
++    # only ever triggers the OSError-fallback-to-reconstruction path) for local rows [5, 15) --
++    # outside that window, device 0's simulated bad sector is never touched, so no reconstruction
++    # happens there at all. RAID5's rotation means not every column within [5, 15) necessarily
++    # dispatches device 0 (it may hold the parity role for some rows in that window), so at least
++    # one -- not necessarily every -- recovered range is expected, precisely confined to it.
++    rw = real_bigfile.row_width
++    flaky_start, flaky_end = _FLAKY_LOCAL_ROWS[0] * rw, _FLAKY_LOCAL_ROWS[1] * rw
++    assert result.recovered, "expected at least one reconstructed range from the flaky-stripe fallback"
++    assert result.verdict == "recovered"
++    for r in result.recovered:
++        assert flaky_start <= r.offset <= flaky_end - r.length, (
++            f"recovered range {r} leaked outside the flaky local-row window [{flaky_start}:{flaky_end})"
++        )
++
++    # Sanity: without read_partial's dedicated fallback, a plain _read() over the same range
++    # propagates the simulated bad-sector OSError directly -- _read_stripe only reconstructs when
++    # stripe.fh IS None, never merely because a read on it happened to fail.
++    with pytest.raises(OSError, match="simulated bad sector"):
++        _make_stream([chunk])._read(0, read_len)
+diff --git b/tests/test_raid56_recovery.py b/tests/test_raid56_recovery.py
+new file mode 100644
+index 0000000..49d2fe3
+--- /dev/null
++++ b/tests/test_raid56_recovery.py
+@@ -0,0 +1,273 @@
++"""Synthetic, hand-built tests for degraded (missing-device) RAID5/RAID6 reads on Btrfs chunks.
++
++These tests build small in-memory chunks with a known physical stripe layout and known
++P/Q parity (computed with a Galois-field implementation that is intentionally independent
++from ``dissect.btrfs.stream``'s own tables, to avoid the test validating the implementation
++against itself), then simulate 1 or 2 "missing" devices and confirm the exact reconstructed
++bytes match the original data.
++
++Reference for the RAID6 P/Q syndrome definitions and dual-erasure recovery formula:
++H. Peter Anvin, "The mathematics of RAID-6" (https://www.kernel.org/pub/linux/kernel/people/hpa/raid6.pdf)
++"""
++
++from __future__ import annotations
++
++import io
++import random
++from uuid import uuid4
++
++import pytest
++
++from dissect.btrfs.c_btrfs import BTRFS_BLOCK_GROUP
++from dissect.btrfs.exceptions import Error
++from dissect.btrfs.stream import Chunk, ChunkStream, Stripe
++
++STRIPE_LENGTH = 64
++
++
++# --- Independent GF(2^8) reference implementation, used only to build test fixtures --- #
++
++
++def _build_gf_tables() -> tuple[list[int], list[int]]:
++    poly = 0x11D  # x^8 + x^4 + x^3 + x^2 + 1, per Anvin section 1
++    exp = [0] * 512
++    log = [0] * 256
++    x = 1
++    for i in range(255):
++        exp[i] = x
++        log[x] = i
++        x <<= 1
++        if x & 0x100:
++            x ^= poly
++    for i in range(255, 512):
++        exp[i] = exp[i - 255]
++    return exp, log
++
++
++_EXP, _LOG = _build_gf_tables()
++
++
++def _ref_gf_mul(a: int, b: int) -> int:
++    if a == 0 or b == 0:
++        return 0
++    return _EXP[_LOG[a] + _LOG[b]]
++
++
++def _ref_xor_blocks(blocks: list[bytes]) -> bytes:
++    result = bytearray(len(blocks[0]))
++    for block in blocks:
++        for i, byte in enumerate(block):
++            result[i] ^= byte
++    return bytes(result)
++
++
++def _ref_compute_p(data_blocks: list[bytes]) -> bytes:
++    return _ref_xor_blocks(data_blocks)
++
++
++def _ref_compute_q(data_blocks: list[bytes]) -> bytes:
++    # Q = sum(g^c * D_c), per Anvin equation (2), g = {02}
++    result = bytearray(len(data_blocks[0]))
++    for c, block in enumerate(data_blocks):
++        g = _EXP[c]
++        for i, byte in enumerate(block):
++            result[i] ^= _ref_gf_mul(byte, g)
++    return bytes(result)
++
++
++def _make_stripe(fh: io.BytesIO | None, devid: int) -> Stripe:
++    return Stripe(fh=fh, offset=0, devid=devid, dev_uuid=uuid4())
++
++
++def _build_raid_chunk(
++    data_stripes: int, nparity: int, num_rows: int, seed: int
++) -> tuple[Chunk, list[io.BytesIO], list[list[bytes]]]:
++    """Build a chunk with ``data_stripes`` data columns, ``nparity`` parity columns (1 = RAID5-style
++    XOR only, 2 = RAID6-style P+Q), spread over ``num_rows`` rows, with the parity rotating across
++    physical devices per-row exactly like real Btrfs chunks (see ``_get_stripe_read_info``).
++
++    Returns the chunk, the list of backing device buffers (indexed by physical stripe position), and
++    the ground-truth data blocks as ``original[row][column]``.
++    """
++    rng = random.Random(seed)
++    num_stripes = data_stripes + nparity
++    chunk_type = BTRFS_BLOCK_GROUP.RAID6 if nparity == 2 else BTRFS_BLOCK_GROUP.RAID5
++
++    device_buffers = [bytearray(num_rows * STRIPE_LENGTH) for _ in range(num_stripes)]
++    original: list[list[bytes]] = []
++
++    for row in range(num_rows):
++        data_blocks = [bytes(rng.randrange(256) for _ in range(STRIPE_LENGTH)) for _ in range(data_stripes)]
++        original.append(data_blocks)
++
++        p_block = _ref_compute_p(data_blocks)
++        q_block = _ref_compute_q(data_blocks) if nparity == 2 else None
++
++        for c, block in enumerate(data_blocks):
++            phys = (row + c) % num_stripes
++            device_buffers[phys][row * STRIPE_LENGTH : (row + 1) * STRIPE_LENGTH] = block
++
++        p_phys = (row + data_stripes) % num_stripes
++        device_buffers[p_phys][row * STRIPE_LENGTH : (row + 1) * STRIPE_LENGTH] = p_block
++
++        if nparity == 2:
++            q_phys = (row + data_stripes + 1) % num_stripes
++            device_buffers[q_phys][row * STRIPE_LENGTH : (row + 1) * STRIPE_LENGTH] = q_block
++
++    fhs = [io.BytesIO(bytes(buf)) for buf in device_buffers]
++    stripes = [_make_stripe(fh, devid=i) for i, fh in enumerate(fhs)]
++
++    chunk = Chunk(
++        offset=0,
++        length=data_stripes * STRIPE_LENGTH * num_rows,
++        stripe_length=STRIPE_LENGTH,
++        type=chunk_type,
++        num_stripes=num_stripes,
++        sub_stripes=0,
++        data_stripes=data_stripes,
++        stripes=stripes,
++    )
++    return chunk, fhs, original
++
++
++def _make_stream(chunk: Chunk) -> ChunkStream:
++    stream = ChunkStream.__new__(ChunkStream)
++    stream.chunks = [chunk]
++    stream._chunk_offsets = [chunk.offset]
++    return stream
++
++
++def _drop_devices(chunk: Chunk, physical_indices: list[int]) -> Chunk:
++    """Return a copy of ``chunk`` with the given physical stripe indices marked as missing (fh=None)."""
++    new_stripes = list(chunk.stripes)
++    for p in physical_indices:
++        s = new_stripes[p]
++        new_stripes[p] = Stripe(fh=None, offset=s.offset, devid=s.devid, dev_uuid=s.dev_uuid)
++    return chunk._replace(stripes=new_stripes)
++
++
++def _flatten(original: list[list[bytes]]) -> bytes:
++    return b"".join(b"".join(row) for row in original)
++
++
++# --- RAID5: single missing device, XOR reconstruction --- #
++
++
++def test_raid5_single_missing_device_every_slot() -> None:
++    data_stripes = 4
++    num_rows = 6
++    chunk, _, original = _build_raid_chunk(data_stripes=data_stripes, nparity=1, num_rows=num_rows, seed=1)
++    expected = _flatten(original)
++
++    num_stripes = chunk.num_stripes
++    # Try every possible physical device as the missing one; across `num_rows` >= num_stripes rows this
++    # exercises the missing device holding data columns *and* the parity column at different rows.
++    for missing_phys in range(num_stripes):
++        degraded = _drop_devices(chunk, [missing_phys])
++        stream = _make_stream(degraded)
++        result = stream._read(0, degraded.length)
++        assert result == expected, f"mismatch with physical device {missing_phys} missing"
++
++
++def test_raid5_missing_parity_device_is_a_noop() -> None:
++    # If the *parity* device happens to be missing for a row, data reads for that row don't need
++    # reconstruction at all (no data column is affected).
++    data_stripes = 3
++    num_rows = 3
++    chunk, _, original = _build_raid_chunk(data_stripes=data_stripes, nparity=1, num_rows=num_rows, seed=2)
++    expected = _flatten(original)
++
++    # Row 0's parity lives at physical index `data_stripes` (since (0 + data_stripes) % num_stripes).
++    degraded = _drop_devices(chunk, [data_stripes])
++    stream = _make_stream(degraded)
++    result = stream._read(0, degraded.length)
++    assert result == expected
++
++
++# --- RAID6: single missing device (via P, and via Q), and dual missing devices --- #
++
++
++def test_raid6_single_missing_device_every_slot() -> None:
++    data_stripes = 5
++    num_rows = 7
++    chunk, _, original = _build_raid_chunk(data_stripes=data_stripes, nparity=2, num_rows=num_rows, seed=3)
++    expected = _flatten(original)
++
++    num_stripes = chunk.num_stripes
++    for missing_phys in range(num_stripes):
++        degraded = _drop_devices(chunk, [missing_phys])
++        stream = _make_stream(degraded)
++        result = stream._read(0, degraded.length)
++        assert result == expected, f"mismatch with physical device {missing_phys} missing"
++
++
++def test_raid6_dual_missing_data_devices() -> None:
++    # Two data columns missing simultaneously (both P and Q survive): exercises the full
++    # Reed-Solomon dual-erasure recovery path.
++    data_stripes = 5
++    num_rows = 7
++    chunk, _, original = _build_raid_chunk(data_stripes=data_stripes, nparity=2, num_rows=num_rows, seed=4)
++    expected = _flatten(original)
++    num_stripes = chunk.num_stripes
++
++    # Row 0: data columns live at physical indices 0..data_stripes-1 directly (row=0 => phys==col).
++    degraded = _drop_devices(chunk, [1, 3])
++    stream = _make_stream(degraded)
++    result = stream._read(0, degraded.length)
++    assert result == expected
++
++    # Also test with a non-trivial row rotation: pick two physical devices and confirm correctness
++    # across every row of the chunk (so at some rows both missing devices are data columns).
++    for pair in [(0, 1), (2, 5), (num_stripes - 1, 0)]:
++        degraded = _drop_devices(chunk, list(pair))
++        stream = _make_stream(degraded)
++        result = stream._read(0, degraded.length)
++        assert result == expected, f"mismatch with physical devices {pair} missing"
++
++
++def test_raid6_one_data_one_parity_missing() -> None:
++    data_stripes = 4
++    num_rows = 5
++    chunk, _, original = _build_raid_chunk(data_stripes=data_stripes, nparity=2, num_rows=num_rows, seed=5)
++    expected = _flatten(original)
++
++    # Row 0: data column 0 is physical 0, P is physical data_stripes, Q is physical data_stripes+1.
++    # Missing data col 0 + P (Q survives) at row 0.
++    degraded = _drop_devices(chunk, [0, data_stripes])
++    stream = _make_stream(degraded)
++    result = stream._read(0, degraded.length)
++    assert result == expected
++
++    # Missing data col 0 + Q (P survives) at row 0.
++    degraded = _drop_devices(chunk, [0, data_stripes + 1])
++    stream = _make_stream(degraded)
++    result = stream._read(0, degraded.length)
++    assert result == expected
++
++
++def test_raid6_too_many_missing_raises() -> None:
++    data_stripes = 3
++    chunk, _, _ = _build_raid_chunk(data_stripes=data_stripes, nparity=2, num_rows=1, seed=6)
++    # Drop all 3 data columns simultaneously - unrecoverable, must not silently return wrong data.
++    degraded = _drop_devices(chunk, [0, 1, 2])
++    stream = _make_stream(degraded)
++    with pytest.raises(Error):
++        stream._read(0, degraded.length)
++
++
++def test_partial_reads_within_reconstructed_stripe() -> None:
++    # Reads that don't start at a stripe boundary, or that span multiple rows, should still
++    # reconstruct correctly.
++    data_stripes = 4
++    num_rows = 4
++    chunk, _, original = _build_raid_chunk(data_stripes=data_stripes, nparity=1, num_rows=num_rows, seed=7)
++    expected = _flatten(original)
++
++    degraded = _drop_devices(chunk, [1])
++    stream = _make_stream(degraded)
++
++    # Read a sub-range that starts mid-stripe and spans a row boundary.
++    start = STRIPE_LENGTH // 2
++    length = STRIPE_LENGTH * 2
++    result = stream._read(start, length)
++    assert result == expected[start : start + length]
+diff --git b/tests/test_raid56_write_hole_csum.py b/tests/test_raid56_write_hole_csum.py
+new file mode 100644
+index 0000000..5941396
+--- /dev/null
++++ b/tests/test_raid56_write_hole_csum.py
+@@ -0,0 +1,274 @@
++"""Stale parity under a lost data window on Btrfs RAID5 (the write hole).
++
++Against the real c4_btrfs_raid5 clean_bigfile fixture (skipped where absent), opened read-only;
++the stale P chunk and the bad sectors are simulated in a file-handle wrapper on read.
++
++1. Only the unreadable sub-blocks are rebuilt: every byte that reads on its own device is served
++   as read (before this change the whole 64 KiB stripe unit around a bad window was rebuilt).
++2. Every rebuilt data sector is checked against the csum tree (crc32c): a mismatch is a failure
++   ``rebuild_csum_mismatch...`` covering the rebuilt bytes only; a match says "csum verified";
++   no checksum (nodatasum) serves the rebuild marked "unverified", with no failure.
++"""
++
++from __future__ import annotations
++
++import os
++from bisect import bisect_right
++from pathlib import Path
++from typing import BinaryIO
++
++import pytest
++
++from dissect.btrfs.btrfs import Btrfs
++from dissect.btrfs.stream import REBUILD_CSUM_MISMATCH, _get_stripe_read_info
++
++CORPUS = Path(os.environ.get("RAID_CORPUS", "corpus"), "c4_btrfs_raid5/clean_bigfile")
++KiB = 1024
++N_ROWS = 6
++ROW = 3
++WIN_POS = 20 * KiB
++WIN_LEN = 16 * KiB
++
++
++class _DamagedFile:
++    """Read-only wrapper: OSError on reads overlapping ``bad``; ``xor`` ranges XORed on the way out."""
++
++    def __init__(self, fh: BinaryIO, bad: list[tuple[int, int]], xor: list[tuple[int, int, int]]):
++        self._fh = fh
++        self._bad = bad
++        self._xor = xor
++
++    def seek(self, offset: int, whence: int = 0) -> int:
++        return self._fh.seek(offset, whence)
++
++    def tell(self) -> int:
++        return self._fh.tell()
++
++    def read(self, size: int = -1) -> bytes:
++        start = self._fh.tell()
++        end = start + size if size and size > 0 else start
++        for a, b in self._bad:
++            if start < b and end > a:
++                raise OSError(f"simulated bad sector: read [{start}:{end}) overlaps [{a}:{b})")
++        data = bytearray(self._fh.read(size))
++        for a, b, pat in self._xor:
++            lo, hi = max(a, start), min(b, start + len(data))
++            for i in range(lo - start, hi - start):
++                data[i] ^= pat
++        return bytes(data)
++
++
++@pytest.fixture
++def ctx():
++    if not CORPUS.is_dir():
++        pytest.skip(f"real corpus not available (set RAID_CORPUS) at {CORPUS}")
++    fhs = [(CORPUS / f"disk{i}.raw").open("rb") for i in range(3)]
++    fs = Btrfs(fhs)
++    ext = fs.get("fixtures/bigfile.bin").extents()[0]
++    lfh = fs._logical_fh
++    logical = ext.disk_offset + ext.offset
++    chunk = lfh.chunks[bisect_right(lfh._chunk_offsets, logical) - 1]
++    row_width = chunk.stripe_length * chunk.data_stripes
++    row0, _, _, _ = _get_stripe_read_info(chunk, logical - chunk.offset)
++    assert (logical - chunk.offset) % row_width == 0
++    with (CORPUS / "bigfile.bin.groundtruth.bin").open("rb") as g:
++        gt = g.read(N_ROWS * row_width)
++    yield fs, chunk, logical, row0, row_width, gt
++    for fh in fhs:
++        fh.close()
++
++
++def _phys(chunk, row0: int, r: int, col: int) -> int:
++    return (row0 + r + col) % chunk.num_stripes
++
++
++def _damage(chunk, row0, bad: dict[int, list[tuple[int, int, int]]], stale: dict[int, list[tuple[int, int]]]):
++    """bad: phys -> [(local row, pos, len)]; stale: phys -> [(local row, pattern)] (whole stripe unit)."""
++    sl = chunk.stripe_length
++    for p in set(bad) | set(stale):
++        s = chunk.stripes[p]
++        b = [(s.offset + (row0 + r) * sl + pos, s.offset + (row0 + r) * sl + pos + ln) for r, pos, ln in bad.get(p, [])]
++        x = [(s.offset + (row0 + r) * sl, s.offset + (row0 + r + 1) * sl, pat) for r, pat in stale.get(p, [])]
++        chunk.stripes[p] = s._replace(fh=_DamagedFile(s.fh, b, x))
++
++
++def _win(chunk, row_width: int, col: int, pos: int = WIN_POS) -> int:
++    """Offset (relative to the file start) of `pos` in data column `col` of local row ROW."""
++    return ROW * row_width + col * chunk.stripe_length + pos
++
++
++def _setup(ctx, stale: bool, col: int = 0, pos: int = WIN_POS, ln: int = WIN_LEN):
++    fs, chunk, logical, row0, row_width, gt = ctx
++    p_phys = _phys(chunk, row0, ROW, chunk.data_stripes)
++    _damage(chunk, row0, {_phys(chunk, row0, ROW, col): [(ROW, pos, ln)]}, {p_phys: [(ROW, 0xA5)]} if stale else {})
++    return fs, chunk, logical, row_width, gt
++
++
++def test_stale_parity_rebuild_is_caught_by_csum_and_only_the_window_is_a_gap(ctx) -> None:
++    fs, chunk, logical, row_width, gt = _setup(ctx, stale=True)
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width)
++    w = _win(chunk, row_width, 0)
++    assert [(f.offset - logical, f.length) for f in res.failures] == [(w, WIN_LEN)]
++    assert res.failures[0].reason.startswith(REBUILD_CSUM_MISMATCH)
++    assert res.recovered == []
++    assert res.data[w : w + WIN_LEN] == bytes(WIN_LEN)
++    patched = bytearray(res.data)
++    patched[w : w + WIN_LEN] = gt[w : w + WIN_LEN]
++    assert bytes(patched) == gt
++
++
++def test_intact_parity_rebuild_is_served_and_csum_verified(ctx) -> None:
++    fs, chunk, logical, row_width, gt = _setup(ctx, stale=False)
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width)
++    assert res.failures == []
++    assert res.data == gt
++    w = _win(chunk, row_width, 0)
++    assert sum(r.length for r in res.recovered) == WIN_LEN
++    assert min(r.offset for r in res.recovered) - logical == w
++    assert max(r.offset + r.length for r in res.recovered) - logical == w + WIN_LEN
++    assert all(r.detail.endswith("; csum verified") for r in res.recovered)
++
++
++def test_verify_csum_false_serves_the_stale_rebuild_but_only_the_window(ctx) -> None:
++    """Sub-block-first alone (no checksum): exactly the 16 KiB window is wrong (XOR 0xA5), the other
++    48 KiB of the stripe unit are returned as read."""
++    fs, chunk, logical, row_width, gt = _setup(ctx, stale=True)
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width, verify_csum=False)
++    assert res.failures == []
++    w = _win(chunk, row_width, 0)
++    diff = [i for i in range(len(gt)) if res.data[i] != gt[i]]
++    assert diff[0] >= w and diff[-1] < w + WIN_LEN
++    assert all(res.data[i] ^ gt[i] == 0xA5 for i in range(w, w + WIN_LEN))
++    assert sum(r.length for r in res.recovered) == WIN_LEN
++
++
++def test_nodatasum_rebuild_is_served_marked_unverified(ctx, monkeypatch) -> None:
++    """No data checksum for the sectors (as on a nodatasum extent): the rebuild is served, no gap,
++    and every recovered range says it is unverified."""
++    fs, chunk, logical, row_width, gt = _setup(ctx, stale=True)
++    monkeypatch.setattr(fs, "data_csum", lambda _logical: None)
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width)
++    assert res.failures == []
++    assert sum(r.length for r in res.recovered) == WIN_LEN
++    assert all("unverified: no data checksum" in r.detail for r in res.recovered)
++
++
++def test_partial_sector_window_gap_covers_only_rebuilt_bytes(ctx) -> None:
++    """2 KiB bad inside a 4 KiB sector: on mismatch only the 2 rebuilt KiB are a gap; the other
++    2 KiB of the sector, read directly, are served as read (== ground truth)."""
++    pos = 20 * KiB + 1024
++    fs, chunk, logical, row_width, gt = _setup(ctx, stale=True, pos=pos, ln=2 * KiB)
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width)
++    w = _win(chunk, row_width, 0, pos)
++    assert [(f.offset - logical, f.length) for f in res.failures] == [(w, 2 * KiB)]
++    patched = bytearray(res.data)
++    patched[w : w + 2 * KiB] = gt[w : w + 2 * KiB]
++    assert bytes(patched) == gt
++
++
++def test_request_starting_inside_a_rebuilt_sector_still_verifies(ctx) -> None:
++    """The request starts 1 KiB into the first bad sector: the rest of that sector is fetched to
++    check it, and the mismatch is still reported for the rebuilt bytes inside the request."""
++    fs, chunk, logical, row_width, gt = _setup(ctx, stale=True)
++    w = _win(chunk, row_width, 0)
++    start = logical + w + 1024
++    res = fs._logical_fh.read_partial(start, WIN_LEN + 8 * KiB)
++    assert [(f.offset - start, f.length) for f in res.failures] == [(0, WIN_LEN - 1024)]
++    assert res.failures[0].reason.startswith(REBUILD_CSUM_MISMATCH)
++
++
++def test_missing_device_row_with_stale_parity_is_one_gap_other_rows_verified(ctx) -> None:
++    """A device absent + stale P in one row: its data unit in that row fails the csum (64 KiB gap);
++    its units in the other rows are rebuilt and verified."""
++    fs, chunk, logical, row0, row_width, gt = ctx
++    p_phys = _phys(chunk, row0, ROW, chunk.data_stripes)
++    target = _phys(chunk, row0, ROW, 1)
++    _damage(chunk, row0, {}, {p_phys: [(ROW, 0xA5)]})
++    chunk.stripes[target] = chunk.stripes[target]._replace(fh=None)
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width)
++    w = ROW * row_width + chunk.stripe_length
++    assert [(f.offset - logical, f.length) for f in res.failures] == [(w, chunk.stripe_length)]
++    assert res.failures[0].reason.startswith(REBUILD_CSUM_MISMATCH)
++    assert res.recovered and all(r.detail.endswith("; csum verified") for r in res.recovered)
++    patched = bytearray(res.data)
++    patched[w : w + chunk.stripe_length] = gt[w : w + chunk.stripe_length]
++    assert bytes(patched) == gt
++
++
++def _one_sector_two_devices(ctx, stale: bool):
++    """Data col 0 bad for one 4 KiB sector at WIN_POS; P bad for the first 512 B of it: 512 B truly
++    lost (two of three stripes), 3.5 KiB rebuildable from P."""
++    fs, chunk, logical, row0, row_width, gt = ctx
++    p_phys = _phys(chunk, row0, ROW, chunk.data_stripes)
++    d_phys = _phys(chunk, row0, ROW, 0)
++    _damage(chunk, row0, {d_phys: [(ROW, WIN_POS, 4 * KiB)], p_phys: [(ROW, WIN_POS, 512)]},
++            {p_phys: [(ROW, 0xA5)]} if stale else {})
++    return fs, chunk, logical, row_width, gt
++
++
++def test_sector_with_rebuilt_and_unrecoverable_bytes_is_not_a_csum_gap(ctx) -> None:
++    """The zero fill of the 512 truly lost bytes fails the sector's crc32c
++    whatever the rebuilt bytes are, so the check says nothing; the correctly rebuilt 3.5 KiB must be
++    served (marked unverified), and only the 512 B is a gap, with a non-csum reason."""
++    fs, chunk, logical, row_width, gt = _one_sector_two_devices(ctx, stale=False)
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width)
++    w = _win(chunk, row_width, 0)
++    assert [(f.offset - logical - w, f.length) for f in res.failures] == [(0, 512)]
++    assert not res.failures[0].reason.startswith(REBUILD_CSUM_MISMATCH)
++    assert res.data[w + 512 : w + 4096] == gt[w + 512 : w + 4096]
++    assert sum(r.length for r in res.recovered) == 3584
++    assert min(r.offset for r in res.recovered) - logical - w == 512
++    assert max(r.offset + r.length for r in res.recovered) - logical - w == 4096
++    assert all(r.detail.endswith("; unverified: part of the sector is unrecoverable") for r in res.recovered)
++    patched = bytearray(res.data)
++    patched[w : w + 512] = gt[w : w + 512]
++    assert bytes(patched) == gt
++
++
++def test_sector_with_rebuilt_and_unrecoverable_bytes_stale_parity_is_labelled_unverified(ctx) -> None:
++    """Same damage with stale P: the checksum cannot decide, so the 3.5 KiB rebuild is served wrong,
++    but labelled unverified in .recovered (not "csum verified"), and no csum-mismatch gap is claimed."""
++    fs, chunk, logical, row_width, gt = _one_sector_two_devices(ctx, stale=True)
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width)
++    w = _win(chunk, row_width, 0)
++    assert [(f.offset - logical - w, f.length) for f in res.failures] == [(0, 512)]
++    assert sum(r.length for r in res.recovered) == 3584
++    assert min(r.offset for r in res.recovered) - logical - w == 512
++    assert max(r.offset + r.length for r in res.recovered) - logical - w == 4096
++    assert all("unverified" in r.detail and "csum verified" not in r.detail for r in res.recovered)
++    assert res.data[w + 512 : w + 4096] != gt[w + 512 : w + 4096]
++
++
++class _TruncatedFile:
++    """Read-only wrapper: the image ends at ``cut`` (a truncated acquisition); reads past it are short."""
++
++    def __init__(self, fh: BinaryIO, cut: int):
++        self._fh = fh
++        self._cut = cut
++
++    def seek(self, offset: int, whence: int = 0) -> int:
++        return self._fh.seek(offset, whence)
++
++    def tell(self) -> int:
++        return self._fh.tell()
++
++    def read(self, size: int = -1) -> bytes:
++        start = self._fh.tell()
++        data = self._fh.read(size)
++        return data[: max(0, self._cut - start)]
++
++
++def test_truncated_device_keeps_the_result_length_and_rebuilds_the_tail(ctx) -> None:
++    """Pre-existing defect: a short read of a truncated device image was spliced into the
++    buffer, shrinking read_partial's result. Now the missing tail is unavailable like a bad sector:
++    the result keeps its length and, with intact parity, the tail is rebuilt and csum-verified."""
++    fs, chunk, logical, row0, row_width, gt = ctx
++    d_phys = _phys(chunk, row0, ROW, 0)
++    s = chunk.stripes[d_phys]
++    cut = s.offset + (row0 + ROW) * chunk.stripe_length + WIN_POS
++    chunk.stripes[d_phys] = s._replace(fh=_TruncatedFile(s.fh, cut))
++    res = fs._logical_fh.read_partial(logical, N_ROWS * row_width)
++    assert len(res.data) == N_ROWS * row_width
++    assert res.failures == []
++    assert res.data == gt
++    assert res.recovered and all("csum verified" in r.detail for r in res.recovered)
+diff --git b/tests/test_sector_damage_mirrors.py b/tests/test_sector_damage_mirrors.py
+new file mode 100644
+index 0000000..e7801e6
+--- /dev/null
++++ b/tests/test_sector_damage_mirrors.py
+@@ -0,0 +1,159 @@
++"""Sector-level read errors on mirror / striped (non-RAID5/6) chunks: ``read_partial``.
++
++Before the fix, ``ChunkStream.read_partial`` re-raised an ``OSError`` on any non-RAID5/6 chunk (the
++whole read failed on one bad sector of copy 0 of a RAID1 chunk, or of a RAID0 stripe), and a RAID10
++stripe unit whose two copies failed at DIFFERENT positions was listed as unrecoverable in full,
++because a unit was only ever tried whole. Now every profile is re-read in sub-blocks, every copy of
++a mirror is tried, and ``.failures`` lists exactly the 512-byte sectors no copy can serve.
++"""
++
++from __future__ import annotations
++
++import io
++from uuid import UUID
++
++import pytest
++
++from dissect.btrfs.c_btrfs import BTRFS_BLOCK_GROUP
++from dissect.btrfs.stream import Chunk, ChunkStream, Stripe
++
++SL = 0x10000
++ROWS = 4
++
++
++class _Flaky(io.BytesIO):
++    """BytesIO whose reads overlapping any bad [start, end) raise OSError (badrange.FlakyFile)."""
++
++    def __init__(self, data: bytes, bad: list[tuple[int, int]]):
++        super().__init__(data)
++        self.bad = bad
++
++    def read(self, n: int = -1) -> bytes:
++        start = self.tell()
++        end = start + (n if n >= 0 else len(self.getbuffer()) - start)
++        for s, e in self.bad:
++            if s < end and e > start:
++                raise OSError(f"bad sector [{s}:{e})")
++        return super().read(n)
++
++
++def _payload(n: int) -> bytes:
++    # every 512-byte sector carries its own index: a wrong or shifted sector is visible
++    return b"".join(i.to_bytes(4, "little") * 128 for i in range(n // 512))
++
++
++def _stream(chunk: Chunk) -> ChunkStream:
++    s = ChunkStream(None)
++    s.chunks = [chunk]
++    s._chunk_offsets = [chunk.offset]
++    return s
++
++
++def _mirror_chunk(profile, ncopies: int, bad: dict[int, list[tuple[int, int]]]) -> tuple[Chunk, bytes]:
++    data = _payload(ROWS * SL)
++    stripes = [Stripe(_Flaky(data, bad.get(i, [])), 0, i + 1, UUID(int=i + 1)) for i in range(ncopies)]
++    return Chunk(0, len(data), SL, profile | BTRFS_BLOCK_GROUP.DATA, ncopies, 0, 1, stripes), data
++
++
++def _raid10_chunk(bad: dict[int, list[tuple[int, int]]]) -> tuple[Chunk, bytes]:
++    num, sub = 4, 2
++    factor = num // sub
++    data = _payload(ROWS * factor * SL)
++    devs = [bytearray(ROWS * SL) for _ in range(num)]
++    for s in range(ROWS * factor):
++        row, group = divmod(s, factor)
++        for c in range(sub):
++            devs[group * sub + c][row * SL : (row + 1) * SL] = data[s * SL : (s + 1) * SL]
++    stripes = [Stripe(_Flaky(bytes(d), bad.get(i, [])), 0, i + 1, UUID(int=i + 1)) for i, d in enumerate(devs)]
++    return Chunk(0, len(data), SL, BTRFS_BLOCK_GROUP.RAID10 | BTRFS_BLOCK_GROUP.DATA, num, sub, 2, stripes), data
++
++
++def _raid0_chunk(bad: dict[int, list[tuple[int, int]]]) -> tuple[Chunk, bytes]:
++    num = 2
++    data = _payload(ROWS * num * SL)
++    devs = [bytearray(ROWS * SL) for _ in range(num)]
++    for s in range(ROWS * num):
++        row, dev = divmod(s, num)
++        devs[dev][row * SL : (row + 1) * SL] = data[s * SL : (s + 1) * SL]
++    stripes = [Stripe(_Flaky(bytes(d), bad.get(i, [])), 0, i + 1, UUID(int=i + 1)) for i, d in enumerate(devs)]
++    return Chunk(0, len(data), SL, BTRFS_BLOCK_GROUP.RAID0 | BTRFS_BLOCK_GROUP.DATA, num, 0, num, stripes), data
++
++
++def _single_chunk(bad: list[tuple[int, int]]) -> tuple[Chunk, bytes]:
++    data = _payload(ROWS * SL)
++    stripes = [Stripe(_Flaky(data, bad), 0, 1, UUID(int=1))]
++    return Chunk(0, len(data), SL, BTRFS_BLOCK_GROUP.DATA, 1, 0, 1, stripes), data
++
++
++def _check(chunk: Chunk, data: bytes, lost: list[tuple[int, int]]) -> None:
++    res = _stream(chunk).read_partial(0, len(data))
++    assert [(f.offset, f.length) for f in res.failures] == lost
++    want = bytearray(data)
++    for off, n in lost:
++        want[off : off + n] = bytes(n)
++    assert res.data == bytes(want)
++
++
++MIRRORS = [(BTRFS_BLOCK_GROUP.RAID1, 2), (BTRFS_BLOCK_GROUP.RAID1C3, 3), (BTRFS_BLOCK_GROUP.RAID1C4, 4),
++           (BTRFS_BLOCK_GROUP.DUP, 2)]
++
++
++@pytest.mark.parametrize(("profile", "n"), MIRRORS)
++def test_mirror_bad_sector_on_first_copy_served_from_other(profile, n) -> None:
++    chunk, data = _mirror_chunk(profile, n, {0: [(SL + 4096, SL + 8192)]})
++    _check(chunk, data, [])
++
++
++@pytest.mark.parametrize(("profile", "n"), MIRRORS)
++def test_mirror_staggered_bad_sectors_in_one_unit_all_served(profile, n) -> None:
++    # every copy bad somewhere in the same 64 KiB unit, never two at one position
++    bad = {i: [(SL + i * 8192, SL + i * 8192 + 4096)] for i in range(n)}
++    chunk, data = _mirror_chunk(profile, n, bad)
++    _check(chunk, data, [])
++
++
++@pytest.mark.parametrize(("profile", "n"), MIRRORS)
++def test_mirror_every_copy_bad_at_one_sector_is_exactly_that_sector(profile, n) -> None:
++    bad = {i: [(2 * SL + 1024, 2 * SL + 1536)] for i in range(n)}
++    bad[0].append((3 * SL, 3 * SL + 512))  # only copy 0: served from the others
++    chunk, data = _mirror_chunk(profile, n, bad)
++    _check(chunk, data, [(2 * SL + 1024, 512)])
++
++
++def test_raid1c3_two_of_three_copies_bad_at_one_offset_served() -> None:
++    bad = {0: [(4096, 8192)], 1: [(4096, 8192)]}
++    chunk, data = _mirror_chunk(BTRFS_BLOCK_GROUP.RAID1C3, 3, bad)
++    _check(chunk, data, [])
++
++
++def test_raid1_read_falls_back_to_other_copy() -> None:
++    chunk, data = _mirror_chunk(BTRFS_BLOCK_GROUP.RAID1, 2, {0: [(4096, 4608)]})
++    s = _stream(chunk)
++    s.seek(0)
++    assert s.read(len(data)) == data
++
++
++def test_raid10_copies_bad_at_different_positions_all_served() -> None:
++    # logical stripe 0 = row 0 of group 0 (devices 0, 1); stripe 1 = row 0 of group 1 (devices 2, 3)
++    bad = {0: [(0, 4096)], 1: [(16384, 20480)], 2: [(8192, 12288)], 3: [(40960, 45056)]}
++    chunk, data = _raid10_chunk(bad)
++    _check(chunk, data, [])
++
++
++def test_raid10_both_copies_bad_at_one_sector_is_exactly_that_sector() -> None:
++    bad = {2: [(SL + 512, SL + 1024), (0, 4096)], 3: [(SL + 512, SL + 1024)]}
++    chunk, data = _raid10_chunk(bad)
++    # device 2/3 row 1 = logical stripe 3 (row 1, group 1) -> logical 3 * SL
++    _check(chunk, data, [(3 * SL + 512, 512)])
++
++
++def test_raid0_bad_sector_is_exactly_that_sector() -> None:
++    # device 1, row 2 = logical stripe 5
++    chunk, data = _raid0_chunk({1: [(2 * SL + 3072, 2 * SL + 4096)], 0: [(0, 512)]})
++    _check(chunk, data, [(0, 512), (5 * SL + 3072, 1024)])
++
++
++def test_single_bad_sector_is_exactly_that_sector() -> None:
++    chunk, data = _single_chunk([(SL + 100, SL + 600)])
++    # 512-byte resolution: [SL+100, SL+600) touches the sectors [SL, SL+1024)
++    _check(chunk, data, [(SL, 1024)])
+diff --git b/tests/test_superblock_mirror.py b/tests/test_superblock_mirror.py
+new file mode 100644
+index 0000000..4a9fe4e
+--- /dev/null
++++ b/tests/test_superblock_mirror.py
+@@ -0,0 +1,106 @@
++"""A device whose primary superblock (64 KiB) cannot be read is opened from its mirror copy.
++
++Earlier versions of dissect.btrfs refused the whole filesystem when one device's primary superblock held an
++unreadable sector (and when the primary on every device did), although each device carries a second copy
++at 64 MiB. The reader now does what btrfs-progs does when it recovers a device's superblock: it reads the
++mirror copies inside the device and takes the valid one with the highest generation. A primary that reads
++is used as before. A device with no readable copy is an absent device (excluded member_metadata_unreadable,
++read degraded within the profile's tolerance); with no device left the reader raises SuperblockUnreadableError,
++a MetadataError (a refusal of the reader), instead of a bare OSError.
++"""
++
++from __future__ import annotations
++
++import gzip
++import io
++from functools import cache
++from pathlib import Path
++
++import pytest
++
++from dissect.btrfs.btrfs import Btrfs
++from dissect.btrfs.exceptions import MetadataError, SuperblockUnreadableError
++from tests.test_btrfs import assert_test_data
++
++RAID1 = ["btrfs-raid1-1.bin.gz", "btrfs-raid1-2.bin.gz"]
++PRIMARY = (0x10000, 0x10000 + 4096)
++MIRROR = (64 << 20, (64 << 20) + 4096)
++
++
++@cache
++def _fixture(name: str) -> bytes:
++    with gzip.open(Path(__file__).parent / "_data" / name, "rb") as f:
++        return f.read()
++
++
++class Unreadable(io.RawIOBase):
++    """``data`` whose reads overlapping any ``[start, end)`` of ``bad`` raise OSError (an unreadable sector)."""
++
++    def __init__(self, data: bytes, bad: list[tuple[int, int]]):
++        self._b = io.BytesIO(data)
++        self._bad = bad
++
++    def readable(self) -> bool:
++        return True
++
++    def seekable(self) -> bool:
++        return True
++
++    def seek(self, off: int, whence: int = io.SEEK_SET) -> int:
++        return self._b.seek(off, whence)
++
++    def tell(self) -> int:
++        return self._b.tell()
++
++    def read(self, size: int = -1) -> bytes:
++        start = self._b.tell()
++        end = start + (size if size is not None and size >= 0 else len(self._b.getbuffer()) - start)
++        for s, e in self._bad:
++            if start < e and end > s:
++                raise OSError(f"simulated bad sector: read [{start}:{end}) overlaps [{s}:{e})")
++        return self._b.read(size)
++
++    def readinto(self, b) -> int:
++        data = self.read(len(b))
++        b[: len(data)] = data
++        return len(data)
++
++
++def test_primary_unreadable_on_one_device_uses_mirror() -> None:
++    fs = Btrfs([Unreadable(_fixture(RAID1[0]), [PRIMARY]), io.BytesIO(_fixture(RAID1[1]))])
++    assert list(fs.superblock_fallback) == [0]
++    assert fs.superblock_fallback[0].startswith("superblock copy at 0x4000000 used; primary superblock at 0x10000")
++    assert "simulated bad sector" in fs.superblock_fallback[0]
++    assert fs.excluded_inputs == []
++    assert_test_data(fs)
++
++
++def test_primary_unreadable_on_every_device_uses_mirrors() -> None:
++    fs = Btrfs([Unreadable(_fixture(n), [PRIMARY]) for n in RAID1])
++    assert sorted(fs.superblock_fallback) == [0, 1]
++    assert_test_data(fs)
++
++
++def test_every_copy_unreadable_on_one_device_drops_it() -> None:
++    fs = Btrfs([Unreadable(_fixture(RAID1[0]), [PRIMARY, MIRROR]), io.BytesIO(_fixture(RAID1[1]))])
++    assert fs.excluded_inputs == [[0, "member_metadata_unreadable"]]
++    assert list(fs.superblock_unreadable) == [0]
++    assert fs.member_identity[0] == {"input": 0, "configuration_id": None, "slot": None, "member_id": None,
++                                     "generation": None}
++    assert sorted(fs.devices) == [2]
++    assert_test_data(fs)  # RAID1: the other device holds every byte
++
++
++def test_every_copy_unreadable_everywhere_is_a_metadata_refusal() -> None:
++    with pytest.raises(SuperblockUnreadableError) as exc:
++        Btrfs([Unreadable(_fixture(n), [PRIMARY, MIRROR]) for n in RAID1])
++    assert isinstance(exc.value, MetadataError)
++    assert isinstance(exc.value, OSError)  # as the bare read error before
++    assert (exc.value.offset, exc.value.length) == (0x10000, 4096)
++    assert str(exc.value).startswith("superblock unreadable on every copy: OSError: simulated bad sector")
++
++
++def test_readable_primary_unchanged() -> None:
++    fs = Btrfs([io.BytesIO(_fixture(n)) for n in RAID1])
++    assert fs.superblock_fallback == {}
++    assert_test_data(fs)
