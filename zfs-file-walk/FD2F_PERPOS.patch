@@ -1,0 +1,337 @@
+diff -ruN a/testbed/raidcorpusgen/experiments/_fixarm.py b/testbed/raidcorpusgen/experiments/_fixarm.py
+--- a/testbed/raidcorpusgen/experiments/_fixarm.py	2026-10-09 15:15:05
++++ b/testbed/raidcorpusgen/experiments/_fixarm.py	2026-10-09 15:15:05
+@@ -50,9 +50,21 @@
+ 
+ #: FD2E-SURVPAD: the head sets whose survivor walk (_shim_e3b_zfs_survivor_read.py) takes the EOF known-zero padding
+ #: of an uncompressed tail block (fd2e = fd2d + SURVPAD). Every older head set reads byte for byte as before.
+-SURVPAD_HEADS = ("fd2e",)
++SURVPAD_HEADS = ("fd2e", "fd2f")
+ 
+ 
+ def survpad_on() -> bool:
+     """True iff this process runs on the trees of a head set with FD2E-SURVPAD."""
+     return fixarm_head() in SURVPAD_HEADS
++
++
++#: FD2F-PERPOS: the head sets whose survivor walk returns an uncompressed L0 file-data block that cannot be rebuilt
++#: whole per position (held data columns as read, positions with at most nparity unknown columns rebuilt, the rest
++#: gaps with a reason) in the primary output instead of one whole-block gap (fd2f = fd2e + PERPOS). Every older head
++#: set reads byte for byte as before.
++PERPOS_HEADS = ("fd2f",)
++
++
++def perpos_on() -> bool:
++    """True iff this process runs on the trees of a head set with FD2F-PERPOS."""
++    return fixarm_head() in PERPOS_HEADS
+diff -ruN a/testbed/raidcorpusgen/experiments/_shim_e3b_zfs_survivor_read.py b/testbed/raidcorpusgen/experiments/_shim_e3b_zfs_survivor_read.py
+--- a/testbed/raidcorpusgen/experiments/_shim_e3b_zfs_survivor_read.py	2026-10-09 15:15:05
++++ b/testbed/raidcorpusgen/experiments/_shim_e3b_zfs_survivor_read.py	2026-10-09 15:15:05
+@@ -304,6 +304,13 @@
+     survpad = zw.survpad_on() and getattr(reader, "elim_dev", None) is None
+     if survpad:
+         size, rec["size_source"] = file_size_from_bonus(fdn)
++    # FD2F-PERPOS (fd2f trees only): a refused uncompressed L0 block is returned per position in the primary output:
++    # its bytes go to the blob, its unrecoverable ranges to rec["gaps"] ([file offset, length, reason]), its rebuilt
++    # ranges to rec["rebuilt"] ([file offset, length]); it is not listed in rec["failed"]. The file size from the
++    # dnode bonus is recorded (rec["size"], None if unparsed) so the output can be read without the scorer's size.
++    perpos = survpad and zw.perpos_on()
++    if perpos:
++        rec.update(size=size, gaps=[], rebuilt=[])
+     if args.block_map:
+         rec["block_map"] = []
+     for blkid, bp, reason in zw.iter_l0_blkptrs(fdn, reader):
+@@ -333,6 +340,23 @@
+                 continue
+             if note:
+                 rec.setdefault("eof_known_zero_not_served", []).append([blkid, note])
++        if res.data is None and perpos:
++            pdata, gaps, rebuilt, note = zw.per_position_read(reader, bp, blkid, bs, size, geo)
++            if pdata is not None:
++                rec["routes"]["per_position"] = rec["routes"].get("per_position", 0) + 1
++                if pdata.count(0) != len(pdata):
++                    out.seek(pos + blkid * bs)
++                    out.write(pdata)
++                a0 = blkid * bs
++                n = len(pdata)
++                rec["gaps"] += [[a0 + o, ln, "data: " + w[:200]] for o, ln, w in gaps]
++                if n < bs:  # past the block's psize inside the datablksz span: nothing was returned there
++                    rec["gaps"].append([a0 + n, bs - n, "data: past the block's psize"])
++                rec["rebuilt"] += [[a0 + o, ln] for o, ln in rebuilt]
++                rec.setdefault("per_position", []).append([blkid, note])
++                continue
++            if note:
++                rec.setdefault("per_position_not_served", []).append([blkid, note])
+         if res.data is None:
+             rec["failed"].append([blkid, "data: " + (res.reason or "")[:240]])
+             rec["routes"]["unrecovered"] = rec["routes"].get("unrecovered", 0) + 1
+diff -ruN a/testbed/raidcorpusgen/experiments/_shim_e4_zfs_parse.py b/testbed/raidcorpusgen/experiments/_shim_e4_zfs_parse.py
+--- a/testbed/raidcorpusgen/experiments/_shim_e4_zfs_parse.py	2026-10-09 15:15:05
++++ b/testbed/raidcorpusgen/experiments/_shim_e4_zfs_parse.py	2026-10-09 15:15:05
+@@ -434,6 +434,12 @@
+         and getattr(reader, "elim_dev", None) is None
+     if survpad:
+         meta["eof_known"] = True
++    # FD2F-PERPOS (fd2f trees only, same scope as SURVPAD): a refused uncompressed L0 block is returned per position
++    # in the primary output (its bytes in the blob; its unrecoverable ranges in "gaps", with their reasons in
++    # "gap_reasons" [[blob offset, length, reason]]; its rebuilt ranges in "rebuilt" [[blob offset, length]]).
++    perpos = survpad and zw.perpos_on()
++    if perpos:
++        meta["per_position"] = True
+     with open(args.out_data, "wb") as blob:
+         for path, objnum, fdn in files:
+             n_blocks = fdn.maxblkid + 1
+@@ -447,6 +453,8 @@
+             buf = bytearray(span)
+             fails = []
+             routes = {}
++            rebuilt = []
++            pp_notes = []
+             bps = [] if dump is not None else None
+             for blkid, bp, reason in zw.iter_l0_blkptrs(fdn, reader):
+                 if blkid >= n_blocks:
+@@ -470,6 +478,19 @@
+                         continue
+                     if note:
+                         r.reason = f"{r.reason or ''} [{note}]"
++                if r.data is None and perpos:
++                    pdata, pgaps, prebuilt, note = zw.per_position_read(reader, bp, blkid, bs, parsed_size, geo)
++                    if pdata is not None:
++                        routes["per_position"] = routes.get("per_position", 0) + 1
++                        buf[blkid * bs: blkid * bs + len(pdata)] = pdata
++                        fails += [[blkid * bs + o, ln, "data: " + w[:160]] for o, ln, w in pgaps]
++                        if len(pdata) < bs:
++                            fails.append([blkid * bs + len(pdata), bs - len(pdata), "data: past the block's psize"])
++                        rebuilt += [[blkid * bs + o, ln] for o, ln in prebuilt]
++                        pp_notes.append([blkid, note])
++                        continue
++                    if note:
++                        r.reason = f"{r.reason or ''} [{note}]"
+                 if r.data is None:
+                     fails.append([blkid * bs, bs, "data: " + (r.reason or "")[:160]])
+                     routes["unrecovered"] = routes.get("unrecovered", 0) + 1
+@@ -483,13 +504,19 @@
+                 blob.seek(pos)
+                 blob.write(content)
+             gaps = []
++            gap_reasons = []
+             for a, n, _why in fails:
+                 a2, b2 = a, min(a + n, size)
+                 if b2 > a2:
+                     gaps.append([pos + a2, b2 - a2])
++                    gap_reasons.append([pos + a2, b2 - a2, _why])
+             rec = {"p": path, "s": size, "ss": ss, "h": hashlib.sha256(content).hexdigest(),
+                    "segs": [[0, pos, size]], "gaps": gaps, "bs": bs, "nl0": n_blocks, "routes": routes,
+                    "fail_reasons": [f[2] for f in fails[:2]]}
++            if perpos:
++                rec.update(gap_reasons=gap_reasons,
++                           rebuilt=[[pos + a, min(a + n, size) - a] for a, n in rebuilt if a < size],
++                           per_position=pp_notes[:64])
+             out.write(json.dumps(rec, separators=(",", ":")) + "\n")
+             for k, v in routes.items():
+                 totals[k] = totals.get(k, 0) + v
+diff -ruN a/testbed/raidcorpusgen/experiments/_shim_e4z_zfs_parse_e3b_fd2f.py b/testbed/raidcorpusgen/experiments/_shim_e4z_zfs_parse_e3b_fd2f.py
+--- a/testbed/raidcorpusgen/experiments/_shim_e4z_zfs_parse_e3b_fd2f.py	1970-01-01 01:00:00
++++ b/testbed/raidcorpusgen/experiments/_shim_e4z_zfs_parse_e3b_fd2f.py	2026-10-09 15:15:05
+@@ -0,0 +1,104 @@
++#!/usr/bin/env python3
++"""FD2F-PERPOS: E4Z READER+PARSER shim for ZFS: E4's ZPL walk (_shim_e4_zfs_parse.py), unchanged, over the
++E3b block reader instead of E3's.
++
++WHAT CHANGES AGAINST E4, AND NOTHING ELSE: the block reader. E4's `--reader raidz` builds E3's
++CachingReader (_shim_e3_zfs_survivor_read.py): per ditto copy, literal data columns / parity
++mirror / P+Q reconstruction, a copy accepted only if its fletcher4 matches. Here `build_reader` is
++replaced by one that builds E3b's DittoReader (_shim_e3b_zfs_survivor_read.py): the same per-copy
++read first (it subclasses the same SurvivorReader with the same metadata cache), and ONLY when
++every copy is refused, the fork's raidz.read_row_ditto over the union of all copies' column maps,
++accepted only if the block's own fletcher4 matches (then decompressed).
++
++Run with PYTHONPATH = the dissect.zfs worktree of feat/E3b-raidz-wide-past-limit (f02197f =
++e4713e1, the tree E4 used, + raidz.read_row_ditto / ditto_symbol_sources).
++
++NOT TAKEN FROM E3b: its name-free (orphan) dnode-array enumeration. E4's parser names a file only
++through the directory tree; a file reached only by object number is, by E4's class definitions,
++not reachable by name. Its bytes are still counted -- by E4's scorer-side presence probe, which
++re-reads the reference walk's L0 block pointers with THIS reader.
++
++The walk, the size parse from the SA bonus, the output format (--out-data blob, --out JSON lines,
++--meta), --dump-blkptrs and --probe are all E4's, by calling _shim_e4_zfs_parse.main. The only
++addition to --meta is the reader's own account of the ditto union (rescues / failures by block
++kind). Evidence: the member image paths given with --disk, nothing else; --mapfile is REFUSED
++(the E3b reader has no input for a ddrescue mapfile). Every open is "rb".
++"""
++from __future__ import annotations
++
++import json
++import subprocess
++import sys
++import traceback
++import types
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++sys.path.insert(0, str(HERE))
++REPO = HERE.parents[2]
++
++#: FD2F-PERPOS copy of _shim_e4z_zfs_parse_e3b_fd2e.py: the two borrowed shims carry zw.per_position_read (the rule
++#: runs on fd2f-marked trees only; on an fd2e tree they read as the fd2e pins). Scratch evaluation: no fd2f commit
++#: exists yet, so they are read from this working tree ("working-tree"); a committed copy pins them to the commit.
++PINS = {"_shim_e3b_zfs_survivor_read": "working-tree", "_shim_e4_zfs_parse": "working-tree"}
++
++
++def _load_pinned(name: str) -> types.ModuleType:
++    rel = f"testbed/raidcorpusgen/experiments/{name}.py"
++    if PINS[name] == "working-tree":
++        src = (HERE / f"{name}.py").read_text()
++    else:
++        src = subprocess.run(["git", "-C", str(REPO), "show", f"{PINS[name]}:{rel}"], capture_output=True,
++                             text=True, check=True).stdout
++    mod = types.ModuleType(name)
++    mod.__file__ = str(REPO / rel)
++    sys.modules[name] = mod
++    exec(compile(src, f"{PINS[name]}:{rel}", "exec"), mod.__dict__)
++    return mod
++
++
++import _shim_zfs_survivor_walk as zw  # noqa: E402
++from dissect.zfs import raidz as zraidz  # noqa: E402
++
++DittoReader = _load_pinned("_shim_e3b_zfs_survivor_read").DittoReader
++e4 = _load_pinned("_shim_e4_zfs_parse")
++
++_READER: list = []
++
++
++def build_reader_e3b(args, disks):
++    if args.reader != "raidz" or args.mapfile:
++        raise SystemExit("E4Z shim: only --reader raidz without --mapfile (the E3b reader takes member images only)")
++    mix: dict = {}  # V7-MIX §Meta keys (refusals propagate to e4.main, which writes them and exits 3)
++    roles, geo, entries, prov = zw._tolerant_roles(disks, getattr(args, "configuration", None), mix)
++    handles = {i: (entries[roles[i]].offset, roles[i].open("rb")) for i in sorted(roles)}
++    reader = DittoReader(min(roles), handles, geo["ashift"], geo["dcols"], geo["nparity"], union=True)
++    _READER.append(reader)
++    info = {"geometry": geo, "roles": {str(k): str(v) for k, v in roles.items()}, "provenance": prov,
++            "block_reader": "E3b DittoReader (_shim_e3b_zfs_survivor_read.py): per-copy read, then ditto union",
++            "raidz_module": zraidz.__file__, "read_row_ditto_present": hasattr(zraidz, "read_row_ditto"),
++            "shim_pins": PINS}
++    info.update({k: v for k, v in mix.items() if k != "refused"})
++    return reader, roles, geo, entries, handles, info
++
++
++def main(argv=None) -> int:
++    argv = list(sys.argv[1:] if argv is None else argv)
++    e4.build_reader = build_reader_e3b
++    rc = e4.main(argv)
++    meta_p = Path(argv[argv.index("--meta") + 1])
++    if _READER and meta_p.exists():
++        r = _READER[0]
++        meta = json.loads(meta_p.read_text())
++        meta.update(union_rescues=r.union_rescues, union_failed=r.union_failed, first_union_rescue=r.first_rescue,
++                    metadata_cache_hits=r.cache_hits)
++        meta_p.write_text(json.dumps(meta))
++    return rc
++
++
++if __name__ == "__main__":
++    try:
++        sys.exit(main())
++    except Exception as e:  # noqa: BLE001
++        print(f"[_shim_e4z_zfs_parse_e3b] FAILED: {e}\n{traceback.format_exc()[-3000:]}", file=sys.stderr)
++        raise
+diff -ruN a/testbed/raidcorpusgen/experiments/_shim_zfs_survivor_walk.py b/testbed/raidcorpusgen/experiments/_shim_zfs_survivor_walk.py
+--- a/testbed/raidcorpusgen/experiments/_shim_zfs_survivor_walk.py	2026-10-09 15:15:05
++++ b/testbed/raidcorpusgen/experiments/_shim_zfs_survivor_walk.py	2026-10-09 15:15:05
+@@ -63,6 +63,7 @@
+ import _shim_zfs_partition as _zfs_partition  # noqa: E402  (FIXARM ZFSFALL: backup GPT / vdev-label probe)
+ from _fixarm import fixarm_on  # noqa: E402  (FD2-FIXARM: the repo-level fixes run on fd2d trees only)
+ from _fixarm import survpad_on  # noqa: E402,F401  (FD2E-SURVPAD: fd2e trees only)
++from _fixarm import perpos_on  # noqa: E402,F401  (FD2F-PERPOS: fd2f trees only)
+ 
+ SECTOR_SIZE = 512
+ GPT_SIGNATURE = b"EFI PART"
+@@ -2824,6 +2825,85 @@
+             return bytes(data[: bp.psize]), f"eof_known_zero(dva{k},known_pieces={len(known)})"
+         why.append(f"dva{k}: {len(fail)} gap ranges remain or the checksum rejects the rebuild")
+     return None, "eof_known_zero_not_served: " + "; ".join(why)[:300]
++
++
++def _merge_ranges(rs):
++    """Sorted, coalesced (offset, length) ranges."""
++    out = []
++    for o, n in sorted((o, n) for o, n in rs if n > 0):
++        if out and out[-1][0] + out[-1][1] >= o:
++            out[-1] = (out[-1][0], max(out[-1][0] + out[-1][1], o + n) - out[-1][0])
++        else:
++            out.append((o, n))
++    return out
++
++
++def per_position_read(reader, bp, blkid, bs, size, geo):
++    """FD2F-PERPOS: the per-position read of one L0 FILE-DATA block the survivor read refused (fd2f trees only).
++
++    The walk reaches this block through block pointers it verified itself (the dnode and every indirect block above
++    it passed their fletcher4); only this block's own data cannot be rebuilt whole, because some sector position has
++    more than nparity unknown columns. Instead of one whole-block gap the block is returned per position, as the
++    unreadable-sector path does (raidz.read_row_tolerant over the held members; an absent member is an absent child):
++
++      * every byte of a held data column is returned as read;
++      * every position (refined to 512-byte pieces) with at most nparity unknown columns is rebuilt from parity and
++        returned, its ranges listed as rebuilt;
++      * every other byte is a gap, with read_row_tolerant's reason (unknown columns vs nparity at that position);
++      * with the file size from the file's OWN dnode bonus (``size``), the 512-byte data pieces wholly at or past EOF
++        and the alignment padding past psize are known zeros (raidz.eof_known_sectors, the bound's known_past_eof),
++        taken without a checksum to confirm them;
++      * where the result has no gap the block checksum can decide, and it must match (else nothing is served).
++
++    Only for an uncompressed block (psize == lsize, compression off): the columns of a compressed block hold the
++    compressed stream, not file bytes. Metadata blocks never come here. Every DVA is tried; the one with the fewest
++    gap bytes inside the file is kept. Returns (data | None, gaps [(rel_off, len, reason)], rebuilt [(rel_off, len)],
++    note); data is the block's first min(psize, bs) bytes (zero in the gaps)."""
++    if bp.embedded or bp.is_hole or not bp.dvas:
++        return None, [], [], None
++    if bp.psize != bp.lsize or bp.compress != ZIO_COMPRESS_OFF:
++        return None, [], [], "per_position_not_served: compressed block (its columns are not file bytes)"
++    want = tuple(bp.cksum) if (bp.checksum == ZIO_CHECKSUM_FLETCHER_4 and bp.cksum is not None) else None
++
++    def verify(d):
++        return None if want is None else fletcher4(bytes(d[: bp.psize])) == want
++
++    n = min(bp.psize, bs)
++    eof = None if size is None else size - blkid * bs
++    lim = n if eof is None else max(0, min(n, eof))  # the file's bytes in this block
++    base = {i: _VdevFile(fh, b + c_zfs.VDEV_LABEL_START_SIZE) for i, (b, fh) in reader.handles.items()}
++    best = None
++    why = []
++    for k, dva in enumerate(bp.dvas):
++        if dva.gang:
++            why.append(f"dva{k}: gang block")
++            continue
++        rmap = bp.columns(dva, geo["ashift"], geo["dcols"], geo["nparity"])
++        children = base
++        used: set = set()
++        if eof is not None and eof >= 0:
++            known = raidz.eof_known_sectors(rmap, min(eof, bp.psize), None)
++            if known:
++                children = raidz.known_zero_children(rmap, base, known, used)
++        rebuilt: list = []
++        try:
++            data, fail, detail = raidz.read_row_tolerant(rmap, children, 1 << geo["ashift"], verify, rebuilt)
++        except (raidz.RAIDZError, OSError) as e:
++            why.append(f"dva{k}: {type(e).__name__}: {e}"[:200])
++            continue
++        gaps = [(o, min(o + ln, n) - o, f"dva{k}: {r}") for o, ln, r in fail if o < n]
++        if not gaps and verify(data) is False:
++            why.append(f"dva{k}: complete, but the block checksum rejects it")
++            continue
++        lost = sum(max(0, min(o + ln, lim) - o) for o, ln, _r in gaps)
++        rb = [(o, min(o + ln, n) - o) for o, ln in _merge_ranges(rebuilt) if o < n]
++        note = (f"per_position(dva{k}{',padding_as_zero=' + str(len(used)) if used else ''}"
++                f",gap_bytes={sum(g[1] for g in gaps)},rebuilt_bytes={sum(r[1] for r in rb)}): {detail or ''}")[:300]
++        if best is None or lost < best[4]:
++            best = (bytes(data[:n]), gaps, rb, note, lost)
++    if best is None:
++        return None, [], [], "per_position_not_served: " + "; ".join(why)[:300]
++    return best[0], best[1], best[2], best[3]
+ 
+ 
+ if __name__ == "__main__":
