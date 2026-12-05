@@ -1,6 +1,6 @@
 # Dissect RAID-recovery extension
 
-Review snapshot of the Dissect extension from the paper. It reads degraded RAID arrays and pools (missing members, unreadable sectors, or both) and returns the recoverable bytes plus a list of gaps (offset, length, reason) and parity-rebuilt ranges.
+Release of the Dissect extension from the paper *Recover What You Can, Report What You Can't: Forensic Data Recovery from Damaged Software RAID Arrays* (DFRWS EU 2027). The Sleuth Kit extension from the same paper is at https://github.com/miqsoft/sleuthkit-raid. It reads degraded RAID arrays and pools (missing members, unreadable sectors, or both) and returns the recoverable bytes plus a list of gaps (offset, length, reason) and parity-rebuilt ranges.
 
 ## Test it (about 2 minutes)
 
@@ -37,8 +37,8 @@ The skipped tests need the multi-GiB evaluation corpus, which is not included. I
 
 The patches show our changes against upstream fox-it Dissect (`dissect.volume` d2da189, `dissect.btrfs` 0549eb0, `dissect.extfs` 3.15).
 
-Mapping ddrescue mapfiles to read errors and volume gaps to file offsets was done by the evaluation scripts; they are not part of this repository.
+Mapping ddrescue mapfiles to read errors and volume gaps to file offsets was done by the evaluation scripts. They are published with the dataset and the per-run results on Zenodo: https://zenodo.org/records/23224458
 
 ## Note
 
-This is the pinned release, prepared for double-blind review: history removed, and identifying paths, project names and internal labels removed from comments, messages and test names (some test files renamed). No code path was changed.
+This is the pinned release that produced the paper's results. It was prepared for double-blind review: history removed, and identifying paths, project names and internal labels removed from comments, messages and test names (some test files renamed). No code path was changed.
