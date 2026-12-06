@@ -455,7 +455,9 @@ class MDVirtualDisk(VirtualDisk):
             except OSError:
                 counts["read_failed"] += 1
                 continue
-            data = [blocks[slot_to_disk[slot]] for slot in range(data_disks)]
+            # slot -> data block; the slot is the Q coefficient exponent (see _get_row_layout)
+            coef_data = [(slot, blocks[disk]) for slot, disk in sorted(slot_to_disk.items())]
+            data = [b for _, b in coef_data]
             if not any(any(b) for b in data):
                 counts["all_zero"] += 1
                 continue
@@ -467,7 +469,7 @@ class MDVirtualDisk(VirtualDisk):
             bad_q = False
             if q_checked and qd_idx is not None:
                 q = 0
-                for slot, b in enumerate(data):
+                for slot, b in coef_data:
                     q ^= int.from_bytes(_gf_mul_bytes(_gf_pow_g(slot), b), "little")
                 bad_q = q != int.from_bytes(blocks[qd_idx], "little")
             counts["p_inconsistent"] += bad_p

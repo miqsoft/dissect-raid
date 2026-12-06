@@ -8,67 +8,6 @@ index 2e944b3..619f216 100644
  .tox/
 +.venv/
 +.ruff_cache/
-diff --git a/README.md a/README.md
-deleted file mode 100644
-index 2dcb992..0000000
---- a/README.md
-+++ /dev/null
-@@ -1,55 +0,0 @@
--# dissect.volume
--
--A Dissect module implementing a parser for different disk volume and partition systems, for example LVM2, GPT and MBR.
--For more information, please see [the documentation](https://docs.dissect.tools/en/latest/projects/dissect.volume/index.html).
--
--## Requirements
--
--This project is part of the Dissect framework and requires Python.
--
--Information on the supported Python versions can be found in the Getting Started section of [the documentation](https://docs.dissect.tools/en/latest/index.html#getting-started).
--
--## Installation
--
--`dissect.volume` is available on [PyPI](https://pypi.org/project/dissect.volume/).
--
--```bash
--pip install dissect.volume
--```
--
--This module is also automatically installed if you install the `dissect` package.
--
--## Build and test instructions
--
--This project uses `tox` to build source and wheel distributions. Run the following command from the root folder to build
--these:
--
--```bash
--tox -e build
--```
--
--The build artifacts can be found in the `dist/` directory.
--
--`tox` is also used to run linting and unit tests in a self-contained environment. To run both linting and unit tests
--using the default installed Python version, run:
--
--```bash
--tox
--```
--
--For a more elaborate explanation on how to build and test the project, please see [the
--documentation](https://docs.dissect.tools/en/latest/contributing/tooling.html).
--
--## Contributing
--
--The Dissect project encourages any contribution to the codebase. To make your contribution fit into the project, please
--refer to [the development guide](https://docs.dissect.tools/en/latest/contributing/developing.html).
--
--## Copyright and license
--
--Dissect is released as open source by Fox-IT (<https://www.fox-it.com>) part of NCC Group Plc
--(<https://www.nccgroup.com>).
--
--Developed by the Dissect Team (<dissect@fox-it.com>) and made available at <https://github.com/fox-it/dissect>.
--
--License terms: AGPL3 (<https://www.gnu.org/licenses/agpl-3.0.html>). For more information, see the LICENSE file.
 diff --git a/dissect/volume/ddf/ddf.py b/dissect/volume/ddf/ddf.py
 index 7dcb0b1..698d990 100644
 --- a/dissect/volume/ddf/ddf.py
@@ -547,10 +486,10 @@ index 8eb3c46..5444602 100644
 +
 +class IMSMMemberSetError(MemberSetError, IMSMError):
 +    """A :class:`MemberSetError` from the IMSM reader. It is also an :class:`IMSMError`, as that reader raised before."""
-diff --git b/dissect/volume/imsm/__init__.py b/dissect/volume/imsm/__init__.py
+diff --git a/dissect/volume/imsm/__init__.py b/dissect/volume/imsm/__init__.py
 new file mode 100644
 index 0000000..e69de29
-diff --git b/dissect/volume/imsm/c_imsm.py b/dissect/volume/imsm/c_imsm.py
+diff --git a/dissect/volume/imsm/c_imsm.py b/dissect/volume/imsm/c_imsm.py
 new file mode 100644
 index 0000000..4f179c6
 --- /dev/null
@@ -680,7 +619,7 @@ index 0000000..4f179c6
 +MPB_SIGNATURE = b"Intel Raid ISM Cfg Sig. "
 +SECTOR_SIZE = 512
 +IMSM_ORD_REBUILD = 1 << 24
-diff --git b/dissect/volume/imsm/imsm.py b/dissect/volume/imsm/imsm.py
+diff --git a/dissect/volume/imsm/imsm.py b/dissect/volume/imsm/imsm.py
 new file mode 100644
 index 0000000..9656302
 --- /dev/null
@@ -1129,7 +1068,7 @@ index 0000000..9656302
 +            f"<IMSMVirtualDisk name={self.name!r} level={int(self.level)} members={self.num_disks} "
 +            f"chunk={self.stripe_size} size={self.size} present={sorted(self.disk_map)}>"
 +        )
-diff --git b/dissect/volume/imsm/infer.py b/dissect/volume/imsm/infer.py
+diff --git a/dissect/volume/imsm/infer.py b/dissect/volume/imsm/infer.py
 new file mode 100644
 index 0000000..c3e0c6d
 --- /dev/null
@@ -2158,7 +2097,7 @@ index 17ba161..54f9080 100644
      fh: BinaryIO, ctype: type[c_lvm.disk_locn | c_lvm.raw_locn]
  ) -> list[c_lvm.disk_locn | c_lvm.raw_locn]:
 diff --git a/dissect/volume/md/md.py b/dissect/volume/md/md.py
-index 6d9ecf4..e7e19c3 100644
+index 6d9ecf4..bee7127 100644
 --- a/dissect/volume/md/md.py
 +++ b/dissect/volume/md/md.py
 @@ -1,56 +1,319 @@
@@ -2544,7 +2483,7 @@ index 6d9ecf4..e7e19c3 100644
          else:
              raise ValueError(
                  "Invalid MD RAID configuration: No valid RAID level found for the reference disk, found: %d",
-@@ -74,9 +378,244 @@ class MDVirtualDisk(VirtualDisk):
+@@ -74,9 +378,246 @@ class MDVirtualDisk(VirtualDisk):
              reference_disk.layout,
              reference_disk.chunk_size,
              reference_disk.raid_disks,
@@ -2626,7 +2565,9 @@ index 6d9ecf4..e7e19c3 100644
 +            except OSError:
 +                counts["read_failed"] += 1
 +                continue
-+            data = [blocks[slot_to_disk[slot]] for slot in range(data_disks)]
++            # slot -> data block; the slot is the Q coefficient exponent (see _get_row_layout)
++            coef_data = [(slot, blocks[disk]) for slot, disk in sorted(slot_to_disk.items())]
++            data = [b for _, b in coef_data]
 +            if not any(any(b) for b in data):
 +                counts["all_zero"] += 1
 +                continue
@@ -2638,7 +2579,7 @@ index 6d9ecf4..e7e19c3 100644
 +            bad_q = False
 +            if q_checked and qd_idx is not None:
 +                q = 0
-+                for slot, b in enumerate(data):
++                for slot, b in coef_data:
 +                    q ^= int.from_bytes(_gf_mul_bytes(_gf_pow_g(slot), b), "little")
 +                bad_q = q != int.from_bytes(blocks[qd_idx], "little")
 +            counts["p_inconsistent"] += bad_p
@@ -2790,7 +2731,7 @@ index 6d9ecf4..e7e19c3 100644
  
  class MDPhysicalDisk(PhysicalDisk):
      """Parse metadata from an MD device.
-@@ -108,6 +647,8 @@ class MDPhysicalDisk(PhysicalDisk):
+@@ -108,6 +649,8 @@ class MDPhysicalDisk(PhysicalDisk):
              self.chunk_size = self.chunk_sectors * SECTOR_SIZE
              self.data_offset = self.sb.data_offset
              self.data_size = self.sb.data_size
@@ -2799,7 +2740,7 @@ index 6d9ecf4..e7e19c3 100644
              self.dev_number = self.sb.dev_number
              self.device_uuid = UUID(bytes_le=self.sb.device_uuid)
  
-@@ -127,6 +668,8 @@ class MDPhysicalDisk(PhysicalDisk):
+@@ -127,6 +670,8 @@ class MDPhysicalDisk(PhysicalDisk):
              self.chunk_sectors = self.chunk_size // SECTOR_SIZE
              self.data_offset = 0
              self.data_size = sb_offset
@@ -2808,7 +2749,7 @@ index 6d9ecf4..e7e19c3 100644
              self.dev_number = self.sb.this_disk.number
              self.device_uuid = None
              self.raid_disk = self.sb.disks[self.dev_number].raid_disk
-@@ -138,6 +681,11 @@ class MDPhysicalDisk(PhysicalDisk):
+@@ -138,6 +683,11 @@ class MDPhysicalDisk(PhysicalDisk):
          self.raid_disks = self.sb.raid_disks
          self.sectors = self.data_size
  
@@ -2820,7 +2761,7 @@ index 6d9ecf4..e7e19c3 100644
          super().__init__(fh, self.data_offset * SECTOR_SIZE, self.data_size * SECTOR_SIZE)
  
  
-@@ -184,6 +732,55 @@ def find_super_block(fh: BinaryIO) -> tuple[int | None, int | None, int | None]:
+@@ -184,6 +734,55 @@ def find_super_block(fh: BinaryIO) -> tuple[int | None, int | None, int | None]:
      return None, None, None
  
  
@@ -3026,7 +2967,7 @@ index 55d1c6a..8928ff9 100644
  
  class PhysicalDisk:
 diff --git a/dissect/volume/raid/stream.py b/dissect/volume/raid/stream.py
-index 2d1edeb..4e5231e 100644
+index 2d1edeb..24fc9e9 100644
 --- a/dissect/volume/raid/stream.py
 +++ b/dissect/volume/raid/stream.py
 @@ -11,6 +11,82 @@ if TYPE_CHECKING:
@@ -3573,7 +3514,7 @@ index 2d1edeb..4e5231e 100644
  
      def __init__(self, virtual_disk: VirtualDisk):
          self.virtual_disk = virtual_disk
-@@ -191,11 +649,81 @@ class RAID456Stream(AlignedStream):
+@@ -191,11 +649,86 @@ class RAID456Stream(AlignedStream):
          self.max_degraded = 2 if self.level == 6 else 1
  
          self.disk_map = self.virtual_disk.disk_map
@@ -3600,41 +3541,44 @@ index 2d1edeb..4e5231e 100644
 +        return length
 +
 +    def _validate_disk_sizes(self) -> None:
-+        """Sanity-check every present disk's claimed and actual size against its siblings.
++        """Refuse a set whose present disks differ in size when one of them is too short for the array.
 +
 +        Catches the "disk recovered from an evidence image with its front truncated" case cleanly
-+        and early (at construction time, before any read is attempted), via two cross-disk
-+        consistency checks:
++        and early (at construction time, before any read is attempted). Every member of a RAID4/5/6
++        set holds the same number of stripe rows, so each present disk must provide
++        ``rows * stripe_size`` bytes from its start in the array. Two checks:
 +
-+        - **Claimed size**: every disk in a RAID4/5/6 set contributes an equally-sized data window
-+          (parity is computed per-stripe across all members alike), so a *present* disk in
-+          ``disk_map`` claiming a different ``.size`` than its peers is itself suspect.
-+        - **Actual underlying length**: similarly, every disk's *underlying file-like object*
-+          should physically be just as long as its peers'. A disk recovered from an evidence image
-+          with some of its front sectors missing entirely still *claims* the same offset/size as
-+          before, but its backing file is now physically shorter than its (otherwise identical)
-+          siblings -- this is checked directly, comparing actual lengths against each other.
++        - **Claimed size**: the present disks claim different sizes (``dev.size``) and at least one
++          of them claims less than its start plus those rows.
++        - **Actual length**: the disks' underlying file-like objects differ in length and at least
++          one of them does not reach ``dev.offset`` plus that end. A disk recovered from an evidence
++          image with some of its front sectors missing still claims its original geometry, but its
++          file is now physically too short.
 +
-+        Both checks are deliberately relative (compared across sibling disks), not derived from
-+        ``virtual_disk.size`` or from ``dev.offset + dev.size`` in isolation: different producers of
-+        ``VirtualDisk``/``PhysicalDisk`` in this codebase use those fields with subtly different
-+        conventions (e.g. MD's own superblock "size" field is documented as being per-component
-+        rather than a total array size; Vinum's ``drive_size`` appears to describe the whole
-+        physical device rather than the data past its own header offset), so neither is a safe
-+        absolute invariant to check against -- but "this disk's peers in the same array are the
-+        same size as it, and their files are actually as long as they claim" holds universally.
-+        This means the check is only effective with at least 2 disks present in ``disk_map`` to
-+        compare against each other; a lone surviving disk has no peer to be validated against here.
++        Disks of different sizes, or images of different lengths, are fine as long as each one covers
++        what the array needs: members of different sizes are normal (md and DDF use the smallest
++        member), and images often carry trailing space. File-like objects whose length cannot be
++        determined are not checked. A set whose disks all have the same size is never refused here;
++        reads past their end are reported as unavailable instead.
 +
 +        This is deliberately *not* a content check: a same-size disk with corrupted-but-present
 +        content is not detectable here (see the class docstring).
 +
 +        Raises:
-+            RAIDError: If a disk's claimed size, or its underlying file-like object's actual
-+                length, doesn't match its sibling disks'.
++            RAIDError: If the disks' claimed sizes, or their underlying file-like objects' actual
++                lengths, differ and one of them is too short for this array.
 +        """
++        stripe_size = self.virtual_disk.stripe_size
++        data_disks = self.virtual_disk.num_disks - self.max_degraded
++        if not stripe_size or data_disks <= 0:
++            return
++        rows = -(-self.virtual_disk.size // (data_disks * stripe_size))
++        needed = rows * stripe_size
++
 +        sizes = {idx: dev.size for idx, (_, dev) in self.disk_map.items()}
-+        if len(set(sizes.values())) > 1:
++        if len(set(sizes.values())) > 1 and any(
++            dev.size < start + needed for start, dev in self.disk_map.values()
++        ):
 +            raise RAIDError(
 +                f"Disks in RAID{self.level} set {self.virtual_disk.uuid} ({self.virtual_disk.name}) have "
 +                f"inconsistent claimed sizes: {sizes}. This usually means one of the disk images is "
@@ -3642,12 +3586,14 @@ index 2d1edeb..4e5231e 100644
 +            )
 +
 +        actual_lengths = {}
-+        for idx, (_, dev) in self.disk_map.items():
++        too_short = False
++        for idx, (start, dev) in self.disk_map.items():
 +            actual_length = self._try_get_length(dev)
 +            if actual_length is not None:
 +                actual_lengths[idx] = actual_length
++                too_short = too_short or actual_length < dev.offset + start + needed
 +
-+        if len(set(actual_lengths.values())) > 1:
++        if len(set(actual_lengths.values())) > 1 and too_short:
 +            raise RAIDError(
 +                f"Disks in RAID{self.level} set {self.virtual_disk.uuid} ({self.virtual_disk.name}) have "
 +                f"inconsistent underlying file lengths: {actual_lengths}. This usually means one of the "
@@ -3657,7 +3603,7 @@ index 2d1edeb..4e5231e 100644
      def _get_stripe_read_info(self, offset: int) -> tuple[int, int, int, int, int | None]:
          """Calculate the stripe, offset in the stripe, data disk, parity disk and "Q" parity disk for a given sector."""
          # Reference: raid5_compute_sector
-@@ -352,27 +880,905 @@ class RAID456Stream(AlignedStream):
+@@ -352,27 +885,910 @@ class RAID456Stream(AlignedStream):
  
          return stripe, offset_in_stripe, dd_idx, pd_idx, qd_idx, ddf_layout
  
@@ -3674,6 +3620,11 @@ index 2d1edeb..4e5231e 100644
 +        Reuses ``_get_stripe_read_info`` (one call per data slot, all landing on this same row) so
 +        every RAID4/5/6 layout variant it already implements gets this mapping for free, rather
 +        than re-deriving (and risking getting subtly wrong) the disk-index rotation per layout.
++
++        DDF layouts (``ROTATING_*``) number the Q coefficients differently: the syndrome runs over
++        all physical disks in order, with the P and Q positions counted as zero blocks, so a data
++        disk's coefficient is its physical disk index (Linux md, ``raid6_idx_to_slot`` with
++        ``ddf_layout``). For those layouts the returned "slot" is therefore the physical disk index.
 +        """
 +        stripe_size = self.virtual_disk.stripe_size
 +        data_disks = self.virtual_disk.num_disks - self.max_degraded
@@ -3682,8 +3633,8 @@ index 2d1edeb..4e5231e 100644
 +        pd_idx = qd_idx = None
 +        for slot in range(data_disks):
 +            offset = (stripe * data_disks + slot) * stripe_size
-+            _, _, disk_idx, pd_idx, qd_idx, _ = self._get_stripe_read_info(offset)
-+            slot_to_disk[slot] = disk_idx
++            _, _, disk_idx, pd_idx, qd_idx, ddf_layout = self._get_stripe_read_info(offset)
++            slot_to_disk[disk_idx if ddf_layout else slot] = disk_idx
 +
 +        return slot_to_disk, pd_idx, qd_idx
 +
@@ -4568,7 +4519,7 @@ index 2d1edeb..4e5231e 100644
  
  class RAID10Stream(AlignedStream):
      """Implements a stream on a RAID10 set."""
-@@ -417,16 +1823,188 @@ class RAID10Stream(AlignedStream):
+@@ -417,16 +1833,188 @@ class RAID10Stream(AlignedStream):
  
              if self.far_offset:
                  stripe *= self.far_copies
@@ -4763,14 +4714,60 @@ index 2d1edeb..4e5231e 100644
 +            pos += step
 +            remaining -= step
 +        return _merge_ranges(predicted)
-diff --git b/tests/imsm/__init__.py b/tests/imsm/__init__.py
+diff --git a/tests/ddf/test_ddf_raid6_degraded.py b/tests/ddf/test_ddf_raid6_degraded.py
+new file mode 100644
+index 0000000..fb3d225
+--- /dev/null
++++ b/tests/ddf/test_ddf_raid6_degraded.py
+@@ -0,0 +1,40 @@
++from __future__ import annotations
++
++import gzip
++import itertools
++from io import BytesIO
++
++import pytest
++
++from dissect.volume.ddf.ddf import DDF
++from tests.conftest import absolute_path
++
++NAMES = [f"_data/ddf/ddf-raid6-{i}.bin.gz" for i in (1, 2, 3, 4)]
++
++
++def _members() -> list[bytes]:
++    out = []
++    for name in NAMES:
++        with gzip.open(absolute_path(name), "rb") as fh:
++            out.append(fh.read())
++    return out
++
++
++def _read_volume(members: list[bytes]) -> bytes:
++    vd = DDF([BytesIO(m) for m in members]).configurations[0].virtual_disks[0]
++    return vd.open().read(vd.size)
++
++
++@pytest.mark.parametrize("missing", list(itertools.combinations(range(4), 2)))
++def test_ddf_raid6_two_members_missing(missing: tuple[int, int]) -> None:
++    """DDF RAID 6 rebuilds two missing members exactly, for every pair.
++
++    DDF layouts number the Q coefficients by physical disk position, unlike the md layouts.
++    """
++    members = _members()
++    expected = _read_volume(members)
++    for i in range(1, 512 + 1):
++        assert expected[(i - 1) * 4096 : i * 4096] == i.to_bytes(2, "little") * 2048
++
++    survivors = [m for idx, m in enumerate(members) if idx not in missing]
++    assert _read_volume(survivors) == expected
+diff --git a/tests/imsm/__init__.py b/tests/imsm/__init__.py
 new file mode 100644
 index 0000000..e69de29
-diff --git b/tests/imsm/data/ext4_csum_2m.runs b/tests/imsm/data/ext4_csum_2m.runs
+diff --git a/tests/imsm/data/ext4_csum_2m.runs b/tests/imsm/data/ext4_csum_2m.runs
 new file mode 100644
 index 0000000..439a126
 Binary files /dev/null and b/tests/imsm/data/ext4_csum_2m.runs differ
-diff --git b/tests/imsm/test_imsm.py b/tests/imsm/test_imsm.py
+diff --git a/tests/imsm/test_imsm.py b/tests/imsm/test_imsm.py
 new file mode 100644
 index 0000000..1a2812a
 --- /dev/null
@@ -5105,7 +5102,7 @@ index 0000000..1a2812a
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/imsm/test_imsm_infer.py b/tests/imsm/test_imsm_infer.py
+diff --git a/tests/imsm/test_imsm_infer.py b/tests/imsm/test_imsm_infer.py
 new file mode 100644
 index 0000000..76996ba
 --- /dev/null
@@ -5397,7 +5394,7 @@ index 0000000..76996ba
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/lvm/test_lvm_leg_align_bad_sectors.py b/tests/lvm/test_lvm_leg_align_bad_sectors.py
+diff --git a/tests/lvm/test_lvm_leg_align_bad_sectors.py b/tests/lvm/test_lvm_leg_align_bad_sectors.py
 new file mode 100644
 index 0000000..77fbaa2
 --- /dev/null
@@ -5493,7 +5490,7 @@ index 0000000..77fbaa2
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/lvm/test_lvm_raid.py b/tests/lvm/test_lvm_raid.py
+diff --git a/tests/lvm/test_lvm_raid.py b/tests/lvm/test_lvm_raid.py
 new file mode 100644
 index 0000000..199c1b5
 --- /dev/null
@@ -5815,7 +5812,39 @@ index 6e8a259..b65129c 100644
 +    with pytest.raises(OSError):
 +        fh.seek(0x10000)
 +        fh.read(0x1000)
-diff --git b/tests/md/test_md_raid456_size.py b/tests/md/test_md_raid456_size.py
+diff --git a/tests/md/test_md_member_longer.py b/tests/md/test_md_member_longer.py
+new file mode 100644
+index 0000000..ffbbccd
+--- /dev/null
++++ b/tests/md/test_md_member_longer.py
+@@ -0,0 +1,26 @@
++from __future__ import annotations
++
++import gzip
++from io import BytesIO
++
++from dissect.volume.md.md import MD
++from tests.conftest import absolute_path
++
++NAMES = [f"_data/md/md-raid5-{i}.bin.gz" for i in (1, 2, 3)]
++
++
++def _read_volume(members: list[bytes]) -> bytes:
++    vd = MD([BytesIO(m) for m in members]).configurations[0].virtual_disks[0]
++    return vd.open().read(vd.size)
++
++
++def test_md_raid5_member_image_longer_than_the_others() -> None:
++    """A member image with trailing space (e.g. a larger disk) opens and reads like the others."""
++    members = []
++    for name in NAMES:
++        with gzip.open(absolute_path(name), "rb") as fh:
++            members.append(fh.read())
++
++    expected = _read_volume(members)
++    longer = [members[0], members[1], members[2] + bytes(1024 * 1024)]
++    assert _read_volume(longer) == expected
+diff --git a/tests/md/test_md_raid456_size.py b/tests/md/test_md_raid456_size.py
 new file mode 100644
 index 0000000..b809691
 --- /dev/null
@@ -5906,7 +5935,7 @@ index 0000000..b809691
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/md/test_md_stale_member.py b/tests/md/test_md_stale_member.py
+diff --git a/tests/md/test_md_stale_member.py b/tests/md/test_md_stale_member.py
 new file mode 100644
 index 0000000..54d9b0f
 --- /dev/null
@@ -6128,7 +6157,7 @@ index 0000000..54d9b0f
 +
 +    assert vd.excluded_members == []
 +    assert list(vd.disk_map) == [0]
-diff --git b/tests/md/test_nested.py b/tests/md/test_nested.py
+diff --git a/tests/md/test_nested.py b/tests/md/test_nested.py
 new file mode 100644
 index 0000000..ed8c60f
 --- /dev/null
@@ -6252,10 +6281,10 @@ index 0000000..ed8c60f
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/raid/__init__.py b/tests/raid/__init__.py
+diff --git a/tests/raid/__init__.py b/tests/raid/__init__.py
 new file mode 100644
 index 0000000..e69de29
-diff --git b/tests/raid/test_heterogeneous_bad_sectors.py b/tests/raid/test_heterogeneous_bad_sectors.py
+diff --git a/tests/raid/test_heterogeneous_bad_sectors.py b/tests/raid/test_heterogeneous_bad_sectors.py
 new file mode 100644
 index 0000000..0eb90b7
 --- /dev/null
@@ -6448,7 +6477,7 @@ index 0000000..0eb90b7
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/raid/test_heterogeneous_damage.py b/tests/raid/test_heterogeneous_damage.py
+diff --git a/tests/raid/test_heterogeneous_damage.py b/tests/raid/test_heterogeneous_damage.py
 new file mode 100644
 index 0000000..e148566
 --- /dev/null
@@ -6862,7 +6891,7 @@ index 0000000..e148566
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/raid/test_mark_unrecoverable.py b/tests/raid/test_mark_unrecoverable.py
+diff --git a/tests/raid/test_mark_unrecoverable.py b/tests/raid/test_mark_unrecoverable.py
 new file mode 100644
 index 0000000..2a52ae7
 --- /dev/null
@@ -6922,7 +6951,7 @@ index 0000000..2a52ae7
 +    assert marked[8:24] == data[8:24]
 +    assert marked[24:32] == b"BADSECT!"
 +    assert marked[32:] == data[32:]
-diff --git b/tests/raid/test_metadata_scan.py b/tests/raid/test_metadata_scan.py
+diff --git a/tests/raid/test_metadata_scan.py b/tests/raid/test_metadata_scan.py
 new file mode 100644
 index 0000000..6f1b575
 --- /dev/null
@@ -7167,7 +7196,7 @@ index 0000000..6f1b575
 +def test_lvm_text_naming_another_pv_is_not_a_candidate() -> None:
 +    a = _lvm_mirror()
 +    assert scan_metadata_area(Unreadable(a[0], [MDA_HEADER]), 4096, 1044480, "X" * 32) is None
-diff --git b/tests/raid/test_mix_member_set.py b/tests/raid/test_mix_member_set.py
+diff --git a/tests/raid/test_mix_member_set.py b/tests/raid/test_mix_member_set.py
 new file mode 100644
 index 0000000..d278d5d
 --- /dev/null
@@ -7673,7 +7702,7 @@ index 0000000..d278d5d
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/raid/test_partial_past_limit.py b/tests/raid/test_partial_past_limit.py
+diff --git a/tests/raid/test_partial_past_limit.py b/tests/raid/test_partial_past_limit.py
 new file mode 100644
 index 0000000..6898aa9
 --- /dev/null
@@ -8077,7 +8106,7 @@ index 0000000..6898aa9
 +        assert sum(f.length for f in res.failures) == 2 * n // 3
 +    finally:
 +        fh.close()
-diff --git b/tests/raid/test_partial_unsolvable_fastpath.py b/tests/raid/test_partial_unsolvable_fastpath.py
+diff --git a/tests/raid/test_partial_unsolvable_fastpath.py b/tests/raid/test_partial_unsolvable_fastpath.py
 new file mode 100644
 index 0000000..dbe3b29
 --- /dev/null
@@ -8355,7 +8384,7 @@ index 0000000..dbe3b29
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git b/tests/raid/test_raid10.py b/tests/raid/test_raid10.py
+diff --git a/tests/raid/test_raid10.py b/tests/raid/test_raid10.py
 new file mode 100644
 index 0000000..cfd2f4a
 --- /dev/null
@@ -8532,7 +8561,7 @@ index 0000000..cfd2f4a
 +    finally:
 +        for fh in fhs_clean + fhs_pf:
 +            fh.close()
-diff --git b/tests/raid/test_sector_retry.py b/tests/raid/test_sector_retry.py
+diff --git a/tests/raid/test_sector_retry.py b/tests/raid/test_sector_retry.py
 new file mode 100644
 index 0000000..e5a1399
 --- /dev/null
@@ -8704,7 +8733,7 @@ index 0000000..e5a1399
 +    finally:
 +        for fh in fhs:
 +            fh.fh.close()
-diff --git b/tests/raid/test_stream.py b/tests/raid/test_stream.py
+diff --git a/tests/raid/test_stream.py b/tests/raid/test_stream.py
 new file mode 100644
 index 0000000..7db4dd9
 --- /dev/null
@@ -9145,7 +9174,7 @@ index 0000000..7db4dd9
 +    stream.seek(0)
 +    got = stream.read(STRIPE_SIZE * 3)
 +    assert got != b"".join(all_blocks)  # wrong, silently -- no RAIDError, no other signal
-diff --git b/tests/raid/test_unreadable_member_metadata.py b/tests/raid/test_unreadable_member_metadata.py
+diff --git a/tests/raid/test_unreadable_member_metadata.py b/tests/raid/test_unreadable_member_metadata.py
 new file mode 100644
 index 0000000..94e7503
 --- /dev/null
@@ -9368,7 +9397,7 @@ index 0000000..94e7503
 +        LVM2([Unreadable(a[0], [bad]), io.BytesIO(a[1])])
 +    with pytest.raises(OSError):
 +        LVM2([Unreadable(r, [bad]) for r in a], tolerate_unlabeled=True)
-diff --git b/tests/raid/test_write_hole_stale_parity.py b/tests/raid/test_write_hole_stale_parity.py
+diff --git a/tests/raid/test_write_hole_stale_parity.py b/tests/raid/test_write_hole_stale_parity.py
 new file mode 100644
 index 0000000..b268111
 --- /dev/null

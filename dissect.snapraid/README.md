@@ -35,11 +35,11 @@ recorded parity-row positions** -- entirely offline, without booting a VM or run
   Dissect package for ext2/3/4) rather than reimplementing an ext4 parser here -- consistent
   with the rest of the Dissect ecosystem building on shared filesystem parsers instead of each
   package reinventing one.
-- Does not verify SnapRAID's own per-block hash (murmur3/spooky2/metro, selected by the
-  content file's `c` tag) -- those algorithms are not reimplemented. Recovered bytes are
-  verified in this package's tests by comparing a full-file SHA-256 against the corpus's own
-  ground-truth manifest hash instead, which is an independent, arguably stronger check for this
-  purpose.
+- Verifies a block rebuilt from parity against SnapRAID's own per-block hash for `spooky2`
+  (SnapRAID's default on 64-bit hosts; see `dissect/snapraid/hash.py`). `murmur3` and `metro`
+  are not implemented: a block rebuilt under those algorithms is marked *unverified* instead.
+  The tests also compare each recovered file's SHA-256 against the corpus's ground-truth
+  manifest.
 - Does not use the content file's anonymous `hole` (`h`) entries -- blocks retained after a
   file's name-association is dropped (e.g. after a forced empty-disk sync) -- as a recovery
   path. Those are parsed (to keep the tag stream position correct) but not exploited; recovery
