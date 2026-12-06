@@ -55,12 +55,37 @@ offset 0) it makes as a result.
 
 from __future__ import annotations
 
+import warnings
 from typing import BinaryIO, NamedTuple
 
 from dissect.util.stream import AlignedStream
 
 from dissect.zfs.exceptions import RAIDZError
-from dissect.zfs.raidz import PARITY_INCONSISTENT, compute_row_asize, compute_row_map, read_row, read_row_tolerant
+from dissect.zfs.raidz import (
+    PARITY_INCONSISTENT,
+    VERDICT_CHECKSUM_VERIFIED,
+    VERDICT_CROSS_CHECK_AGREES,
+    VERDICT_UNVERIFIABLE_REBUILD,
+    VERDICT_UNVERIFIED_COPY,
+    VERDICTS,
+    compute_row_asize,
+    compute_row_map,
+    read_row,
+    read_row_tolerant,
+    rebuild_verdict,
+)
+
+__all__ = [
+    "VERDICTS",
+    "VERDICT_CHECKSUM_VERIFIED",
+    "VERDICT_CROSS_CHECK_AGREES",
+    "VERDICT_UNVERIFIABLE_REBUILD",
+    "VERDICT_UNVERIFIED_COPY",
+    "PartialRead",
+    "RaidzStream",
+    "RecoveredRange",
+    "UnrecoverableRange",
+]
 
 
 class UnrecoverableRange(NamedTuple):
@@ -85,7 +110,14 @@ class UnrecoverableRange(NamedTuple):
     reason: str
 
 
-class RecoveredRange(NamedTuple):
+class _RecoveredRangeBase(NamedTuple):
+    offset: int
+    length: int
+    detail: str
+    verdict: str
+
+
+class RecoveredRange(_RecoveredRangeBase):
     """A byte range within a :meth:`RaidzStream.read_partial` request that came back correct but
     required parity reconstruction, because at least one data or parity column of that row's
     child vdev was missing (``children.get(devidx) is None``).
@@ -98,11 +130,21 @@ class RecoveredRange(NamedTuple):
     reconstruction via the beyond-nparity column-level fallback -- the common "normal" case, and
     the fallback's directly-read columns, are both deliberately not enumerated here, to avoid this
     list growing as large as the read itself and because neither required reconstruction.
+
+    ``verdict`` says how far the served bytes could be checked and is never empty: one of
+    :data:`VERDICTS`. At the vdev layer a rebuilt row has no block checksum to check it, so it is
+    ``"parity cross-check agrees"`` where every rebuilt sector position was rebuilt from two parities
+    that agree, and ``"unverifiable rebuild"`` otherwise (see :func:`~dissect.zfs.raidz.rebuild_verdict`).
+    ``detail`` is the free-text provenance. Constructing a range with any other verdict raises
+    ``ValueError``.
     """
 
-    offset: int
-    length: int
-    detail: str
+    __slots__ = ()
+
+    def __new__(cls, offset: int, length: int, detail: str, verdict: str) -> RecoveredRange:
+        if verdict not in VERDICTS:
+            raise ValueError(f"RecoveredRange verdict must be one of {sorted(VERDICTS)}, got {verdict!r}")
+        return super().__new__(cls, offset, length, detail, verdict)
 
 
 class PartialRead(NamedTuple):
@@ -119,8 +161,8 @@ class PartialRead(NamedTuple):
     recovered: list[RecoveredRange]
 
     @property
-    def verdict(self) -> str:
-        """"normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
+    def outcome(self) -> str:
+        """The read-level outcome: "normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
         one row was parity-reconstructed), or "partial" (some bytes unrecoverable -- see ``.failures``).
         """
         if self.failures:
@@ -128,6 +170,18 @@ class PartialRead(NamedTuple):
         if self.recovered:
             return "recovered"
         return "normal"
+
+    @property
+    def verdict(self) -> str:
+        """Deprecated alias of :attr:`outcome`; emits a :class:`DeprecationWarning`. This is the read-level
+        outcome, NOT the per-range ``verdict`` of a :class:`RecoveredRange`.
+        """
+        warnings.warn(
+            "PartialRead.verdict is deprecated (it is the read-level outcome, not a range verdict); use .outcome",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.outcome
 
     def summary(self) -> str:
         total = len(self.data)
@@ -423,7 +477,12 @@ class RaidzStream(AlignedStream):
                         seg_end = min(max(rel, slice_start), slice_end)
                         if seg_end > cur:
                             recovered.append(
-                                RecoveredRange(row_start + cur, seg_end - cur, f"Row {row_index}: {detail}")
+                                RecoveredRange(
+                                    row_start + cur,
+                                    seg_end - cur,
+                                    f"Row {row_index}: {detail}",
+                                    rebuild_verdict(detail),
+                                )
                             )
                         cur = max(cur, min(rel + rlen, slice_end))
                 buf_offset = abs_start - offset
@@ -436,6 +495,7 @@ class RaidzStream(AlignedStream):
                         abs_start,
                         abs_len,
                         f"Row {row_index}: reconstructed (missing data devidx {sorted(missing_data)})",
+                        VERDICT_UNVERIFIABLE_REBUILD,  # read_row rebuilds from one parity, no cross-check
                     )
                 )
 

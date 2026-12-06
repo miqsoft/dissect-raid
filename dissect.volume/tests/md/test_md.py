@@ -227,12 +227,12 @@ def test_md_raid1_read_partial_survivors(md_raid1: list[BinaryIO], members: tupl
     assert fh.failure_ranges(0, vd.size) == []
     if 0 in vd.disk_map:
         assert res.recovered == []
-        assert res.verdict == "normal"
+        assert res.outcome == "normal"
     else:
         # role 0 (the primary copy) is absent: every byte is mirror-copy service, reported as RAID10 does
         assert sum(r.length for r in res.recovered) == vd.size
         assert all("mirror copy on role 1" in r.detail for r in res.recovered)
-        assert res.verdict == "recovered"
+        assert res.outcome == "recovered"
 
 
 def test_md_raid1_read_partial_bad_sectors(md_raid1: list[BinaryIO]) -> None:

@@ -94,11 +94,11 @@ def test_target_and_parity_bad_at_different_sectors_recover_whole_and_verified()
     truth = files["d1"][1]
     with _array(files, bad_files={"d1": [(0, 8)]}, bad_parity=[(32, 40)]) as arr:
         old = arr.recover_file_partial("d1", "b", granule=None)
-        assert old.verdict == "partial" and [(f.start, f.end) for f in old.failures] == [(0, None)]  # whole-block path
+        assert old.outcome == "partial" and [(f.start, f.end) for f in old.failures] == [(0, None)]  # whole-block path
         res = arr.recover_file_partial("d1", "b", granule=G)
         assert res.failures == []
         assert res.data == truth
-        assert res.verdict == "recovered"
+        assert res.outcome == "recovered"
         got = [(r.source, r.start, r.end, r.verified) for r in res.recovered]
         assert got == [("reconstructed", 0, 8, True), ("direct", 8, 64, None)]
 

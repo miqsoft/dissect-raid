@@ -291,7 +291,7 @@ def test_read_partial_healthy_range_is_verdict_normal(
     result = heterogeneous_stream.read_partial(0, ROWS_PER_RANGE * rw)
     assert not result.failures
     assert not result.recovered
-    assert result.verdict == "normal"
+    assert result.outcome == "normal"
     assert result.data == _ground_truth_slice(real_bigfile, 0, ROWS_PER_RANGE * rw)
 
 
@@ -363,7 +363,7 @@ def test_read_partial_recovers_good_ranges_and_flags_bad_range_across_full_span(
     assert sum(f.length for f in c_failures) < (c[1] - c[0]), (
         "expected read_partial to still recover part of range C, not lose all of it"
     )
-    assert result.verdict == "partial"
+    assert result.outcome == "partial"
 
 
 def test_read_partial_middle_bad_range_with_good_only_on_one_side(
@@ -397,7 +397,7 @@ def test_read_partial_middle_bad_range_with_good_only_on_one_side(
     assert sum(f.length for f in c_failures) < (c[1] - c[0]), (
         "expected read_partial to still recover part of range C, not lose all of it"
     )
-    assert result.verdict == "partial"
+    assert result.outcome == "partial"
 
 
 # --- (d): the present-but-OSError fallback, distinct from formally-missing --- #
@@ -503,7 +503,7 @@ def test_read_partial_recovers_present_but_flaky_stripe_via_reconstruction(real_
     rw = real_bigfile.row_width
     flaky_start, flaky_end = _FLAKY_LOCAL_ROWS[0] * rw, _FLAKY_LOCAL_ROWS[1] * rw
     assert result.recovered, "expected at least one reconstructed range from the flaky-stripe fallback"
-    assert result.verdict == "recovered"
+    assert result.outcome == "recovered"
     for r in result.recovered:
         assert flaky_start <= r.offset <= flaky_end - r.length, (
             f"recovered range {r} leaked outside the flaky local-row window [{flaky_start}:{flaky_end})"

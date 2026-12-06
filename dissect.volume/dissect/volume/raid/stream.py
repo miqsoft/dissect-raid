@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from enum import IntEnum
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -160,7 +161,30 @@ class UnrecoverableRange(NamedTuple):
     reason: str
 
 
-class RecoveredRange(NamedTuple):
+# Closed vocabulary of the check verdict every :class:`RecoveredRange` carries: how far the served
+# bytes could be checked. Other packages of this release use the same four strings.
+VERDICT_CHECKSUM_VERIFIED = "block checksum verified"  # matched a format checksum/hash
+VERDICT_CROSS_CHECK_AGREES = "parity cross-check agrees"  # independent rebuilds agree (RAID6 P == Q)
+VERDICT_UNVERIFIABLE_REBUILD = "unverifiable rebuild"  # rebuilt from parity, nothing left to check it
+VERDICT_UNVERIFIED_COPY = "unverified copy"  # served from another mirror copy no checksum checked
+VERDICTS = frozenset(
+    {
+        VERDICT_CHECKSUM_VERIFIED,
+        VERDICT_CROSS_CHECK_AGREES,
+        VERDICT_UNVERIFIABLE_REBUILD,
+        VERDICT_UNVERIFIED_COPY,
+    }
+)
+
+
+class _RecoveredRangeBase(NamedTuple):
+    offset: int
+    length: int
+    detail: str
+    verdict: str
+
+
+class RecoveredRange(_RecoveredRangeBase):
     """A byte range within a :meth:`RAID456Stream.read_partial` request that came back correct but
     required parity reconstruction, either because ``dd_idx`` was missing from ``disk_map``, or
     because a present disk's own read failed and reconstruction was used as a fallback.
@@ -169,11 +193,19 @@ class RecoveredRange(NamedTuple):
     A range NOT recorded here (and not in ``.failures``) was a plain direct read off a healthy disk --
     the common "normal" case is deliberately not enumerated, to avoid this list growing as large as
     the read itself for the fully-healthy path.
+
+    ``verdict`` says how far the served bytes could be checked and is never empty: one of
+    :data:`VERDICTS` (``"block checksum verified"``, ``"parity cross-check agrees"``,
+    ``"unverifiable rebuild"``, ``"unverified copy"``). ``detail`` is the free-text provenance.
+    Constructing a range with any other verdict raises ``ValueError``.
     """
 
-    offset: int
-    length: int
-    detail: str
+    __slots__ = ()
+
+    def __new__(cls, offset: int, length: int, detail: str, verdict: str) -> RecoveredRange:
+        if verdict not in VERDICTS:
+            raise ValueError(f"RecoveredRange verdict must be one of {sorted(VERDICTS)}, got {verdict!r}")
+        return super().__new__(cls, offset, length, detail, verdict)
 
 
 class PartialRead(NamedTuple):
@@ -190,8 +222,8 @@ class PartialRead(NamedTuple):
     recovered: list[RecoveredRange]
 
     @property
-    def verdict(self) -> str:
-        """"normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
+    def outcome(self) -> str:
+        """The read-level outcome: "normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
         one byte was parity-reconstructed), or "partial" (some bytes unrecoverable -- see ``.failures``).
         """
         if self.failures:
@@ -199,6 +231,18 @@ class PartialRead(NamedTuple):
         if self.recovered:
             return "recovered"
         return "normal"
+
+    @property
+    def verdict(self) -> str:
+        """Deprecated alias of :attr:`outcome`; emits a :class:`DeprecationWarning`. This is the read-level
+        outcome, NOT the per-range ``verdict`` of a :class:`RecoveredRange`.
+        """
+        warnings.warn(
+            "PartialRead.verdict is deprecated (it is the read-level outcome, not a range verdict); use .outcome",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.outcome
 
     def summary(self) -> str:
         total = len(self.data)
@@ -233,8 +277,14 @@ def _append_coalesced(ranges: list, item: NamedTuple) -> None:
     """Append ``item`` (an :class:`UnrecoverableRange` or :class:`RecoveredRange`) to ``ranges``, extending
     the last entry instead when it ends exactly where ``item`` starts. The first entry's reason/detail is
     kept (the convention of ``RAID456Stream._read_span_partial``), so a sector-by-sector retry does not
-    turn one bad run into hundreds of 512-byte entries."""
-    if ranges and ranges[-1].offset + ranges[-1].length == item.offset and type(ranges[-1]) is type(item):
+    turn one bad run into hundreds of 512-byte entries. Two recovered ranges with different verdicts are
+    never merged."""
+    if (
+        ranges
+        and ranges[-1].offset + ranges[-1].length == item.offset
+        and type(ranges[-1]) is type(item)
+        and getattr(ranges[-1], "verdict", None) == getattr(item, "verdict", None)
+    ):
         ranges[-1] = ranges[-1]._replace(length=ranges[-1].length + item.length)
     else:
         ranges.append(item)
@@ -1404,7 +1454,7 @@ class RAID456Stream(AlignedStream):
             detail = f"disk {dd_idx} missing from disk_map"
 
         try:
-            block, check = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
+            block, check, verdict = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
         except (RAIDError, OSError) as e:
             if can_split:
                 self._split_span(pos, length, base, buf, failures, recovered, level)
@@ -1413,7 +1463,7 @@ class RAID456Stream(AlignedStream):
             return
 
         buf[pos - base : pos - base + length] = block
-        recovered.append(RecoveredRange(pos, length, f"{detail}; {check}"))
+        recovered.append(RecoveredRange(pos, length, f"{detail}; {check}", verdict))
 
     def _split_span(
         self,
@@ -1460,13 +1510,13 @@ class RAID456Stream(AlignedStream):
         offset_in_device = stripe * stripe_size + offset_in_stripe
 
         if dd_idx not in self.disk_map:
-            block, check = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
+            block, check, _ = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
             return block, f"disk {dd_idx} missing from disk_map; {check}"
 
         try:
             return self._read_disk_block(dd_idx, offset_in_device, length), None
         except OSError as ose:
-            block, check = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
+            block, check, _ = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
             return block, f"read of disk {dd_idx} failed ({ose}), reconstructed; {check}"
 
     def _reconstruct_checked(
@@ -1476,8 +1526,11 @@ class RAID456Stream(AlignedStream):
         qd_idx: int | None,
         offset_in_device: int,
         length: int,
-    ) -> tuple[bytes, str]:
+    ) -> tuple[bytes, str, str]:
         """Rebuild ``dd_idx`` at this span and say how far the rebuild could be checked.
+
+        Returns ``(bytes, check, verdict)``: ``check`` is the free-text note appended to the range's
+        detail, ``verdict`` the matching member of :data:`VERDICTS`.
 
         RAID6 with every other member readable here (so P and Q are both available for ONE unknown):
         the span is rebuilt from P and, independently, from Q. Equal -> served, check "P and Q
@@ -1499,15 +1552,19 @@ class RAID456Stream(AlignedStream):
                         f"{PARITY_INCONSISTENT}: P and Q rebuilds disagree (disk {dd_idx}, device offset "
                         f"{offset_in_device} +{length}: {n_diff} of {length} bytes differ)"
                     )
-                return via_p, "P and Q rebuilds agree"
+                return via_p, "P and Q rebuilds agree", VERDICT_CROSS_CHECK_AGREES
 
         try:
             block = self._reconstruct_block(dd_idx, pd_idx, qd_idx, offset_in_device, length)
         except (RAIDError, OSError):
             block = self._reconstruct_probed(dd_idx, pd_idx, qd_idx, offset_in_device, length)
         if self.level == 6:
-            return block, "unverified: a second member is unavailable here, no independent parity to cross-check"
-        return block, "unverified: single parity, a stale P cannot be detected"
+            return (
+                block,
+                "unverified: a second member is unavailable here, no independent parity to cross-check",
+                VERDICT_UNVERIFIABLE_REBUILD,
+            )
+        return block, "unverified: single parity, a stale P cannot be detected", VERDICT_UNVERIFIABLE_REBUILD
 
     def _pq_rebuilds(
         self, dd_idx: int, pd_idx: int, qd_idx: int, offset_in_device: int, length: int
@@ -1749,7 +1806,10 @@ class RAID1Stream(AlignedStream):
             if role != primary:
                 recovered.append(
                     RecoveredRange(
-                        pos, step, f"primary role {primary} unavailable/unreadable, used mirror copy on role {role}"
+                        pos,
+                        step,
+                        f"primary role {primary} unavailable/unreadable, used mirror copy on role {role}",
+                        VERDICT_UNVERIFIED_COPY,
                     )
                 )
             return True
@@ -1947,6 +2007,7 @@ class RAID10Stream(AlignedStream):
                                     pos + p,
                                     step,
                                     f"primary device {dev} unavailable/unreadable, used mirror copy on device {sdev}",
+                                    VERDICT_UNVERIFIED_COPY,
                                 ),
                             )
                     failures.extend(sfail)
@@ -1959,6 +2020,7 @@ class RAID10Stream(AlignedStream):
                             pos,
                             read_length,
                             f"primary device {dev} unavailable/unreadable, used mirror copy on device {used_dev}",
+                            VERDICT_UNVERIFIED_COPY,
                         )
                     )
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import sys
+import warnings
 import zlib
 from bisect import bisect_right
 from functools import cache
@@ -48,7 +49,30 @@ class UnrecoverableRange(NamedTuple):
     reason: str
 
 
-class RecoveredRange(NamedTuple):
+# Closed vocabulary of the check verdict every :class:`RecoveredRange` carries: how far the served
+# bytes could be checked. The other packages of this release use the same four strings.
+VERDICT_CHECKSUM_VERIFIED = "block checksum verified"  # matched the data checksum (csum tree)
+VERDICT_CROSS_CHECK_AGREES = "parity cross-check agrees"  # independent rebuilds agree
+VERDICT_UNVERIFIABLE_REBUILD = "unverifiable rebuild"  # rebuilt from parity, nothing left to check it
+VERDICT_UNVERIFIED_COPY = "unverified copy"  # served from another mirror copy no checksum checked
+VERDICTS = frozenset(
+    {
+        VERDICT_CHECKSUM_VERIFIED,
+        VERDICT_CROSS_CHECK_AGREES,
+        VERDICT_UNVERIFIABLE_REBUILD,
+        VERDICT_UNVERIFIED_COPY,
+    }
+)
+
+
+class _RecoveredRangeBase(NamedTuple):
+    offset: int
+    length: int
+    detail: str
+    verdict: str
+
+
+class RecoveredRange(_RecoveredRangeBase):
     """A byte range within a :meth:`ChunkStream.read_partial` request that came back correct but
     required RAID5/6 parity reconstruction, either because the targeted physical stripe was
     formally missing (``stripe.fh is None``), or because a present stripe's own read failed and
@@ -61,11 +85,21 @@ class RecoveredRange(NamedTuple):
     ``.failures``) was a plain direct read off a present stripe -- the common "normal" case is
     deliberately not enumerated, to avoid this list growing as large as the read itself for the
     fully-healthy path.
+
+    ``verdict`` says how far the served bytes could be checked and is never empty: one of
+    :data:`VERDICTS`. A rebuild whose sector matches the csum tree is ``"block checksum verified"``;
+    one with no data checksum to check it (nodatasum, metadata, csum type not implemented, csum tree
+    unreadable, part of the sector unrecoverable) or with the check switched off
+    (``verify_csum=False``) is ``"unverifiable rebuild"``. ``detail`` is the free-text provenance.
+    Constructing a range with any other verdict raises ``ValueError``.
     """
 
-    offset: int
-    length: int
-    detail: str
+    __slots__ = ()
+
+    def __new__(cls, offset: int, length: int, detail: str, verdict: str) -> RecoveredRange:
+        if verdict not in VERDICTS:
+            raise ValueError(f"RecoveredRange verdict must be one of {sorted(VERDICTS)}, got {verdict!r}")
+        return super().__new__(cls, offset, length, detail, verdict)
 
 
 class PartialRead(NamedTuple):
@@ -83,8 +117,8 @@ class PartialRead(NamedTuple):
     recovered: list[RecoveredRange]
 
     @property
-    def verdict(self) -> str:
-        """"normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
+    def outcome(self) -> str:
+        """The read-level outcome: "normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
         one byte was parity-reconstructed), or "partial" (some bytes unrecoverable -- see ``.failures``).
         """
         if self.failures:
@@ -92,6 +126,18 @@ class PartialRead(NamedTuple):
         if self.recovered:
             return "recovered"
         return "normal"
+
+    @property
+    def verdict(self) -> str:
+        """Deprecated alias of :attr:`outcome`; emits a :class:`DeprecationWarning`. This is the read-level
+        outcome, NOT the per-range ``verdict`` of a :class:`RecoveredRange`.
+        """
+        warnings.warn(
+            "PartialRead.verdict is deprecated (it is the read-level outcome, not a range verdict); use .outcome",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.outcome
 
     def summary(self) -> str:
         total = len(self.data)
@@ -368,6 +414,7 @@ class ChunkStream(AlignedStream):
         sector = fs.sector_size
         end = offset + length
         outcome: dict[int, tuple[str, str]] = {}  # sector start -> (kind, text)
+        verdicts = {"ok": VERDICT_CHECKSUM_VERIFIED, "unverified": VERDICT_UNVERIFIABLE_REBUILD}
 
         for r in recovered:
             s = r.offset // sector * sector
@@ -426,11 +473,17 @@ class ChunkStream(AlignedStream):
                     failures.append(UnrecoverableRange(p, q - p, text))
                 else:
                     detail = f"{r.detail}; {text}"
+                    verdict = verdicts[kind]
                     last = new_recovered[-1] if new_recovered else None
-                    if last is not None and last.offset + last.length == p and last.detail == detail:
-                        new_recovered[-1] = RecoveredRange(last.offset, last.length + (q - p), detail)
+                    if (
+                        last is not None
+                        and last.offset + last.length == p
+                        and last.detail == detail
+                        and last.verdict == verdict
+                    ):
+                        new_recovered[-1] = RecoveredRange(last.offset, last.length + (q - p), detail, verdict)
                     else:
-                        new_recovered.append(RecoveredRange(p, q - p, detail))
+                        new_recovered.append(RecoveredRange(p, q - p, detail, verdict))
                 p = q
         return new_recovered
 
@@ -505,7 +558,8 @@ def _read_span_partial(
 
     buf[pos - base : pos - base + length] = data
     if detail is not None:
-        recovered.append(RecoveredRange(pos, length, detail))
+        # parity rebuild; read_partial's csum check (_verify_rebuilt) upgrades this where a checksum matches
+        recovered.append(RecoveredRange(pos, length, detail, VERDICT_UNVERIFIABLE_REBUILD))
 
 
 def _split_span(

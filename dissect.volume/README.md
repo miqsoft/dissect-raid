@@ -40,6 +40,12 @@ tox
 For a more elaborate explanation on how to build and test the project, please see [the
 documentation](https://docs.dissect.tools/en/latest/contributing/tooling.html).
 
+## Check verdict of recovered ranges
+
+`read_partial()` returns the ranges that were served from parity or from another mirror copy as `RecoveredRange(offset, length, detail, verdict)`. `verdict` is never empty and is one of four fixed strings (`dissect.volume.raid.stream.VERDICTS`): `"block checksum verified"`, `"parity cross-check agrees"` (RAID6: the P and Q rebuilds agree), `"unverifiable rebuild"` (rebuilt from parity with nothing left to check it: single parity, or RAID6 with a second member also unavailable at that span) and `"unverified copy"` (served from another RAID1/RAID10 copy that no checksum checked). `detail` stays the free-text provenance.
+
+The whole read result has a different, read-level value, `outcome` (`"normal"`, `"recovered"` or `"partial"`; `"stale_served"` for an md array read with `allow_stale`). Its old name `PartialRead.verdict` still works as a deprecated alias that emits a `DeprecationWarning`; it is not the per-range `verdict`.
+
 ## Contributing
 
 The Dissect project encourages any contribution to the codebase. To make your contribution fit into the project, please

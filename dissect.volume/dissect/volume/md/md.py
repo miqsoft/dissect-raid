@@ -508,7 +508,7 @@ def _annotate_stale(stream: BinaryIO, vdisk: MDVirtualDisk, stale: list[Excluded
       reconstructed with, a served stale member (empty unless ``allow_stale`` re-admitted one).
     - ``read_partial``/``failure_ranges``: every failure range names the excluded stale member(s)
       whose absence it depends on; with ``allow_stale`` the result's ``stale`` lists the served
-      ranges and ``verdict`` is ``"stale_served"`` when that is the only thing to report.
+      ranges and ``outcome`` is ``"stale_served"`` when that is the only thing to report.
     - ``read``: an error raised because a stale member was left out names it.
     """
     left_out = {item.raid_disk: item for item in stale if not item.served}
@@ -611,10 +611,11 @@ class MDPartialRead(PartialRead):
         return self
 
     @property
-    def verdict(self) -> str:
+    def outcome(self) -> str:
+        """As :attr:`PartialRead.outcome`, plus ``"stale_served"`` when ranges came from a stale member and nothing failed."""
         if not self.failures and self.stale:
             return "stale_served"
-        return super().verdict
+        return super().outcome
 
 
 class MDPhysicalDisk(PhysicalDisk):

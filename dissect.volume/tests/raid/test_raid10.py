@@ -113,7 +113,7 @@ def test_missing_disk_read_partial_is_verdict_recovered() -> None:
 
         assert not result.failures
         assert result.recovered
-        assert result.verdict == "recovered"
+        assert result.outcome == "recovered"
         for r in result.recovered:
             assert 0 <= r.offset <= vd.size - r.length
     finally:
@@ -134,7 +134,7 @@ def test_degraded_fixture_disk_map_unaffected_by_mdadm_fail() -> None:
     try:
         assert sorted(vd.disk_map.keys()) == [0, 1, 2, 3]
         result = vd.open().read_partial(0, vd.size)
-        assert result.verdict == "normal"
+        assert result.outcome == "normal"
         assert not result.failures
         assert not result.recovered
     finally:
@@ -162,7 +162,7 @@ def test_partial_failed_fixture_silent_corruption_not_exposed_by_this_read_path(
         pf_stream = vd_pf.open()
         result = pf_stream.read_partial(0, vd_pf.size)
 
-        assert result.verdict == "normal"
+        assert result.outcome == "normal"
         assert not result.failures
         assert not result.recovered
         assert result.data == clean_data

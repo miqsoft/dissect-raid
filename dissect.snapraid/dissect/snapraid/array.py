@@ -12,6 +12,7 @@ two capabilities this package exists for:
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Literal, NamedTuple
 
@@ -154,6 +155,37 @@ def _xor_into(acc: bytearray, data: bytes) -> None:
     acc[:] = combined.to_bytes(n, "little")
 
 
+# Closed vocabulary of the check verdict of a recovered range: how far the served bytes could be
+# checked. The other packages of this release use the same four strings. SnapRAID only produces the
+# first and the third: it has no second parity to cross-check against here and serves no mirror copy.
+VERDICT_CHECKSUM_VERIFIED = "block checksum verified"  # matched the content file's block hash
+VERDICT_CROSS_CHECK_AGREES = "parity cross-check agrees"  # independent rebuilds agree
+VERDICT_UNVERIFIABLE_REBUILD = "unverifiable rebuild"  # rebuilt from parity, nothing left to check it
+VERDICT_UNVERIFIED_COPY = "unverified copy"  # served from another mirror copy no checksum checked
+VERDICTS = frozenset(
+    {
+        VERDICT_CHECKSUM_VERIFIED,
+        VERDICT_CROSS_CHECK_AGREES,
+        VERDICT_UNVERIFIABLE_REBUILD,
+        VERDICT_UNVERIFIED_COPY,
+    }
+)
+
+
+def rebuild_verdict(source: str, verified: bool | None) -> str | None:
+    """The verdict of one recovered block or file span, from its ``source`` and ``verified``.
+
+    A rebuild (``"reconstructed"`` or ``"reconstructed_partial"``) whose bytes matched the stored block
+    hash is ``"block checksum verified"``; every other rebuild (no stored hash, hash algorithm not
+    implemented, a partial block that cannot be hashed) is ``"unverifiable rebuild"``. A ``"direct"``
+    read is not a recovery -- nothing was rebuilt or copied -- and a ``"failed"`` span served nothing,
+    so both have no verdict (``None``).
+    """
+    if source in ("direct", "failed"):
+        return None
+    return VERDICT_CHECKSUM_VERIFIED if verified is True else VERDICT_UNVERIFIABLE_REBUILD
+
+
 class UnrecoverableBlock(NamedTuple):
     """One block of a :meth:`SnapraidArray.recover_file_partial` target that could not be
     reconstructed. ``position`` is ``Block.position`` -- the parity-row index SnapRAID itself
@@ -210,6 +242,15 @@ class RecoveredBlock(NamedTuple):
     end: int | None = None
     verified: bool | None = None
 
+    @property
+    def verdict(self) -> str | None:
+        """How far the served bytes were checked, one of :data:`VERDICTS`: ``"block checksum verified"``
+        for a rebuild whose bytes hash to the stored block hash, ``"unverifiable rebuild"`` for any other
+        rebuild. ``None`` for a ``"direct"`` read, which is not a recovery (nothing was rebuilt).
+        Derived from ``source`` and ``verified``, so it can never be empty for a rebuild.
+        """
+        return rebuild_verdict(self.source, self.verified)
+
 
 class PartialRecovery(NamedTuple):
     """Result of :meth:`SnapraidArray.recover_file_partial`. ``data`` is always exactly
@@ -223,8 +264,8 @@ class PartialRecovery(NamedTuple):
     recovered: list[RecoveredBlock]
 
     @property
-    def verdict(self) -> str:
-        """"normal" (no failures, every block read directly), "recovered" (fully recovered, but
+    def outcome(self) -> str:
+        """The read-level outcome: "normal" (no failures, every block read directly), "recovered" (fully recovered, but
         at least one block was XOR-reconstructed), or "partial" (some blocks unrecoverable --
         see ``.failures``).
         """
@@ -235,11 +276,30 @@ class PartialRecovery(NamedTuple):
         return "normal"
 
     @property
+    def verdict(self) -> str:
+        """Deprecated alias of :attr:`outcome`; emits a :class:`DeprecationWarning`. This is the read-level
+        outcome, NOT the per-range ``verdict`` of a :class:`RecoveredRange`.
+        """
+        warnings.warn(
+            "PartialRecovery.verdict is deprecated (it is the read-level outcome, not a range verdict); use .outcome",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.outcome
+
+    @property
     def unverified(self) -> list[RecoveredBlock]:
         """Every parity rebuild (whole or partial) that was NOT confirmed by the content file's
         block hash.
         """
         return [r for r in self.recovered if r.source != "direct" and r.verified is not True]
+
+    @property
+    def rebuilds(self) -> list[RecoveredBlock]:
+        """Every recovered block that was rebuilt from parity, each with a non-empty ``verdict``
+        (direct reads are not recoveries and are left out).
+        """
+        return [r for r in self.recovered if r.source != "direct"]
 
 
 class FileSpan(NamedTuple):
@@ -255,6 +315,11 @@ class FileSpan(NamedTuple):
     source: str
     verified: bool | None
     detail: str
+
+    @property
+    def verdict(self) -> str | None:
+        """As :attr:`RecoveredBlock.verdict`; ``None`` for a ``"failed"`` or ``"direct"`` span."""
+        return rebuild_verdict(self.source, self.verified)
 
 
 def file_spans(target: FileEntry, result: PartialRecovery, block_size: int) -> tuple[list[FileSpan], list[FileSpan]]:

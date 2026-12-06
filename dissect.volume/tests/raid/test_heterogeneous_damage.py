@@ -179,7 +179,7 @@ def test_raid5_heterogeneous_damage_single_read_partial_success() -> None:
             in_window = beyond[0] <= f.offset <= beyond[1] - f.length
             assert in_window, f"failure {f} leaked outside the intended beyond-tolerance window {beyond}"
         assert sum(f.length for f in result.failures) == beyond[1] - beyond[0]
-        assert result.verdict == "partial"
+        assert result.outcome == "partial"
 
         # (b') The in-tolerance region has at least some reconstructed bytes localized in
         # `.recovered` (disk 1 is only a *data* role for some rows in RAID5's rotation, so not
@@ -219,7 +219,7 @@ def test_raid5_healthy_read_partial_is_verdict_normal() -> None:
 
         assert not result.failures
         assert not result.recovered
-        assert result.verdict == "normal"
+        assert result.outcome == "normal"
         assert hashlib.sha256(result.data).digest() == hashlib.sha256(
             ground_truth[read_start - BIGFILE_ARRAY_OFFSET : read_end - BIGFILE_ARRAY_OFFSET]
         ).digest()
@@ -251,7 +251,7 @@ def test_raid5_missing_disk_read_partial_is_verdict_recovered() -> None:
 
         assert not result.failures
         assert result.recovered
-        assert result.verdict == "recovered"
+        assert result.outcome == "recovered"
         for r in result.recovered:
             assert read_start <= r.offset <= read_end - r.length
         assert hashlib.sha256(result.data).digest() == hashlib.sha256(
@@ -393,7 +393,7 @@ def test_raid6_heterogeneous_damage_single_read_partial_success() -> None:
 
         # (e) Overall verdict reflects the presence of any failure at all (from the beyond-tolerance
         # region only, now that T2 fully recovers).
-        assert result.verdict == "partial"
+        assert result.outcome == "partial"
 
         # (f) T1/T1'/T2 are all 1-or-2-missing-but-in-tolerance throughout (disk 3 permanently
         # absent, disk 2 additionally row-scoped-flaky in T2) -- disk 3 is only a *data* role for

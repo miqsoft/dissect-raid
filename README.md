@@ -4,12 +4,12 @@ Release of the Dissect extension from the paper *Recover What You Can, Report Wh
 
 ## Test it (about 2 minutes)
 
-Requires Python 3.10 or newer.
+Requires Python 3.10 to 3.14 (run on 3.10, 3.12 and 3.14). Python 3.15 is not supported yet: the released `dissect.cstruct` 4.x builds its parser on `re.Scanner` with capturing groups, which Python 3.15 rejects (`ValueError: Cannot use capturing groups in re.Scanner`), so every package except dissect.snapraid fails on import; only the unreleased `dissect.cstruct` 5.0 development builds load on 3.15, and they are outside the `<5` range these packages declare. The `[full]` extra on dissect.btrfs installs `backports.zstd`, which the zstandard test needs on Python below 3.14.
 
 ```
 python3 -m venv .venv && . .venv/bin/activate
 SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 pip install pytest \
-  -e ./dissect.volume -e ./dissect.btrfs -e ./dissect.extfs -e ./dissect.zfs -e ./dissect.snapraid
+  -e ./dissect.volume -e "./dissect.btrfs[full]" -e ./dissect.extfs -e ./dissect.zfs -e ./dissect.snapraid
 for p in dissect.volume dissect.btrfs dissect.extfs dissect.zfs dissect.snapraid; do (cd $p && python -m pytest -q); done
 ```
 
@@ -17,11 +17,11 @@ Expected:
 
 | Package | Passed | Skipped |
 |---|---|---|
-| dissect.volume | 331 | 53 |
-| dissect.btrfs | 103 | 24 |
+| dissect.volume | 370 | 53 |
+| dissect.btrfs | 118 | 24 |
 | dissect.extfs | 28 | 0 |
-| dissect.zfs | 260 | 70 |
-| dissect.snapraid | 48 | 15 |
+| dissect.zfs | 282 | 70 |
+| dissect.snapraid | 61 | 15 |
 
 The skipped tests need the multi-GiB evaluation corpus, which is not included. If you have it, set `RAID_CORPUS=<corpus root>` and they run as well.
 

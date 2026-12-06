@@ -336,7 +336,7 @@ def test_read_partial_healthy_read_is_verdict_normal(bigfile_geometry, groundtru
 
     assert not result.failures
     assert not result.recovered
-    assert result.verdict == "normal"
+    assert result.outcome == "normal"
     assert result.data == groundtruth_bytes[: n_rows * ROW_SIZE]
 
 
@@ -357,7 +357,7 @@ def test_read_partial_missing_column_read_is_verdict_recovered(bigfile_geometry,
 
     assert not result.failures
     assert result.recovered
-    assert result.verdict == "recovered"
+    assert result.outcome == "recovered"
     assert sum(r.length for r in result.recovered) == n_rows * ROW_SIZE
     assert result.data == groundtruth_bytes[: n_rows * ROW_SIZE]
 
@@ -458,7 +458,7 @@ def test_read_partial_recovers_good_segments_and_flags_beyond_tolerance_segment_
         f"expected column-granular failures {sorted(expected_failure_spans)}, got {actual_failure_spans}"
     )
     assert sum(f.length for f in result.failures) == sum(length for _, length in expected_failure_spans)
-    assert result.verdict == "partial"
+    assert result.outcome == "partial"
 
     # Every directly-recovered data-column span within the beyond-tolerance window must be
     # real, byte-exact content -- not just "not flagged as a failure".
@@ -506,7 +506,7 @@ def test_read_partial_1_of_4_disks_recovers_survivors_own_data_columns_not_below
     n_rows = 40
     result = stream.read_partial(0, n_rows * ROW_SIZE)
 
-    assert result.verdict == "partial"  # every row here exceeds nparity=2 (3 disks down) -- some loss is real
+    assert result.outcome == "partial"  # every row here exceeds nparity=2 (3 disks down) -- some loss is real
 
     row_asize = raidz.compute_row_asize(ROW_SIZE, ASHIFT, DCOLS, NPARITY)
     row_size_half = ROW_SIZE // 2

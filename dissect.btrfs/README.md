@@ -43,6 +43,12 @@ tox
 For a more elaborate explanation on how to build and test the project, please see [the
 documentation](https://docs.dissect.tools/en/latest/contributing/tooling.html).
 
+## Check verdict of recovered ranges
+
+`ChunkStream.read_partial()` lists every parity-rebuilt range as `RecoveredRange(offset, length, detail, verdict)`. `verdict` is never empty and is one of four fixed strings (`dissect.btrfs.stream.VERDICTS`): `"block checksum verified"` where the rebuilt sector matches the csum tree, `"unverifiable rebuild"` where nothing could check it (nodatasum, a csum type that is not implemented, `verify_csum=False`), and the two verdicts the sibling packages use for cross-checked and mirror-copy ranges. A rebuild whose checksum mismatches is a gap, not a range.
+
+The whole `PartialRead` result has a different, read-level value, `outcome` (`"normal"`, `"recovered"` or `"partial"`). Its old name `PartialRead.verdict` still works as a deprecated alias that emits a `DeprecationWarning`; it is not the per-range `verdict`.
+
 ## Contributing
 
 The Dissect project encourages any contribution to the codebase. To make your contribution fit into the project, please

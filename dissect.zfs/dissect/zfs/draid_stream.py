@@ -83,8 +83,15 @@ from dissect.zfs.raidz import (
     known_zero_children,
     read_row,
     read_row_tolerant,
+    rebuild_verdict,
 )
-from dissect.zfs.stream import PartialRead, RecoveredRange, UnrecoverableRange
+from dissect.zfs.stream import (
+    VERDICT_CHECKSUM_VERIFIED,
+    VERDICT_UNVERIFIABLE_REBUILD,
+    PartialRead,
+    RecoveredRange,
+    UnrecoverableRange,
+)
 
 _MASK64 = (1 << 64) - 1
 
@@ -332,7 +339,12 @@ class DraidStream:
             if ok:
                 note = (f"EOF zero padding: {len(used)} unreadable {MIN_READ_SECTOR}-byte pieces wholly past the "
                         "file's EOF taken as known zeros; block checksum verified")
-                return PartialRead(bytes(buf), [], [RecoveredRange(o, n, f"{d}; {note}") for o, n, d in rebuilt])
+                # the block checksum verified the whole block, so every rebuilt range in it is checksum verified
+                return PartialRead(
+                    bytes(buf),
+                    [],
+                    [RecoveredRange(o, n, f"{d}; {note}", VERDICT_CHECKSUM_VERIFIED) for o, n, d in rebuilt],
+                )
             why = ("the block checksum cannot decide (algorithm unknown)" if ok is None else
                    "the block checksum rejects the rebuild that takes the padding as zeros")
         marked = []
@@ -368,7 +380,8 @@ class DraidStream:
                         recovered.append(RecoveredRange(
                             pos, take,
                             f"{where}: data column on child {col.devidx} reconstructed from parity "
-                            f"(missing children {missing})"))
+                            f"(missing children {missing})",
+                            VERDICT_UNVERIFIABLE_REBUILD))  # read_row rebuilds from one parity, no cross-check
                     pos += take
                 continue
             except (RAIDZError, OSError) as exc:
@@ -419,13 +432,13 @@ class DraidStream:
                             recovered.append(RecoveredRange(
                                 row.abd_offset + cur, lo - cur,
                                 f"{where}: data column on child {col.devidx} rebuilt around unreadable "
-                                f"sectors ({detail})"))
+                                f"sectors ({detail})", rebuild_verdict(detail)))
                         cur = max(cur, hi)
                     if cur < pos + take:
                         recovered.append(RecoveredRange(
                             row.abd_offset + cur, pos + take - cur,
                             f"{where}: data column on child {col.devidx} rebuilt around unreadable "
-                            f"sectors ({detail})"))
+                            f"sectors ({detail})", rebuild_verdict(detail)))
                 pos += take
         return PartialRead(bytes(buf), failures, recovered)
 
@@ -454,7 +467,7 @@ class DraidStream:
             for r in res.recovered:
                 a, b = max(lo, bstart + r.offset), min(hi, bstart + r.offset + r.length)
                 if b > a:
-                    recovered.append(RecoveredRange(a, b - a, r.detail))
+                    recovered.append(RecoveredRange(a, b - a, r.detail, r.verdict))
         return PartialRead(bytes(buf), failures, recovered)
 
 

@@ -495,6 +495,20 @@ PARITY_INCONSISTENT = "parity_inconsistent"
 #: Prefix of a ``read_row_tolerant`` failure reason for rebuilt bytes of a block whose checksum
 #: matches none of the reconstructions tried.
 REBUILD_CKSUM_MISMATCH = "rebuild_cksum_mismatch"
+#: Closed vocabulary of the check verdict of a recovered range: how far the served bytes could be
+#: checked. The other packages of this release use the same four strings.
+VERDICT_CHECKSUM_VERIFIED = "block checksum verified"  # matched the block checksum
+VERDICT_CROSS_CHECK_AGREES = "parity cross-check agrees"  # independent rebuilds agree (P against Q)
+VERDICT_UNVERIFIABLE_REBUILD = "unverifiable rebuild"  # rebuilt from parity, nothing left to check it
+VERDICT_UNVERIFIED_COPY = "unverified copy"  # served from another mirror copy no checksum checked
+VERDICTS = frozenset(
+    {
+        VERDICT_CHECKSUM_VERIFIED,
+        VERDICT_CROSS_CHECK_AGREES,
+        VERDICT_UNVERIFIABLE_REBUILD,
+        VERDICT_UNVERIFIED_COPY,
+    }
+)
 #: Size (bytes) a data sector (``1 << ashift``) whose read fails is re-read in, so that the pieces
 #: of it that do read are served as read and only the rest is rebuilt.
 SUBSECTOR_PROBE = 512
@@ -1162,6 +1176,30 @@ def _eof_known_zero_decision(rmap, children, sector, verify, min_sector, known_z
         why = ("the block checksum cannot decide (algorithm unknown)" if ok is None else
                "the block checksum rejects the rebuild that takes the padding as zeros")
     return children, None, (closable, why)
+
+
+def rebuild_verdict(detail: str | None) -> str:
+    """The verdict (a member of :data:`VERDICTS`) of the rebuilt bytes a :func:`read_row_tolerant` ``detail`` describes.
+
+    ``detail`` is the string ``read_row_tolerant`` returns for a row that needed a rebuild; its
+    tail says how far the rebuild was checked, in fixed phrases produced in this module. This is the
+    one place that reads them back (``read_row_tolerant`` keeps its three-value return):
+
+    - the block checksum verified the row's data (also when the EOF zero padding was taken as known
+      and the checksum then verified the whole row): ``"block checksum verified"``;
+    - every rebuilt sector position was cross-checked between parities and all agree:
+      ``"parity cross-check agrees"``;
+    - anything else (a single reconstruction with nothing to compare, a mix of both, or a row where
+      some positions disagree, whose agreeing rest the string does not separate from single ones):
+      ``"unverifiable rebuild"``, the weakest verdict, so a row is never reported as better checked
+      than it was.
+    """
+    detail = detail or ""
+    if VERDICT_CHECKSUM_VERIFIED in detail:
+        return VERDICT_CHECKSUM_VERIFIED
+    if detail.endswith("every rebuilt sector cross-checked between parities, all agree"):
+        return VERDICT_CROSS_CHECK_AGREES
+    return VERDICT_UNVERIFIABLE_REBUILD
 
 
 def _eof_finish(data, failures, detail, eof_note, eof_unserved):

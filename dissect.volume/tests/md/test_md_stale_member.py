@@ -173,7 +173,9 @@ def test_allow_stale_serves_stale_data_marked(level: int, present: dict, readmit
     for m in vd.excluded_members:
         assert m.reason.startswith("stale_member_served(events " if m.served else "stale_member(events ")
     assert res.failures == []
-    assert res.verdict == "stale_served"
+    assert res.outcome == "stale_served"
+    with pytest.warns(DeprecationWarning, match="use .outcome"):  # the deprecated alias follows the override
+        assert res.verdict == "stale_served"
     assert res.stale
     assert all("stale_member_served(events " in r.reason for r in res.stale)
     assert MARK in res.data  # the stale bytes really are served ...

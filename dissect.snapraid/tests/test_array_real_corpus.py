@@ -43,7 +43,7 @@ def test_recover_file_partial_short_circuits_direct_read_for_a_live_file() -> No
         partial = arr.recover_file_partial(target_disk, target_path)
 
         assert partial.failures == []
-        assert partial.verdict == "normal"
+        assert partial.outcome == "normal"
         assert partial.recovered
         assert all(r.source == "direct" for r in partial.recovered)
 
@@ -67,7 +67,7 @@ def test_recover_file_partial_deleted_unsynced_is_verdict_recovered() -> None:
         partial = arr.recover_file_partial(target_disk, target_path)
 
         assert partial.failures == []
-        assert partial.verdict == "recovered"
+        assert partial.outcome == "recovered"
         assert len(partial.recovered) == 1
         assert partial.recovered[0].source == "reconstructed"
         assert hashlib.sha256(partial.data).hexdigest() == FIXTURE_SHA256["fixture_0.bin"]
@@ -197,7 +197,7 @@ def test_recover_file_partial_zero_fills_and_flags_only_the_broken_block(monkeyp
         # XOR-reconstructed, NOT read directly -- and the overall verdict reflects the failure.
         healthy_recovered = next(r for r in partial.recovered if r.position == healthy_position)
         assert healthy_recovered.source == "reconstructed"
-        assert partial.verdict == "partial"
+        assert partial.outcome == "partial"
 
         with pytest.raises(OSError, match="simulated bad sector"):
             arr.recover_file(target_disk, target_path)

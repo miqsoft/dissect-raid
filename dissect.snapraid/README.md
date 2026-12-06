@@ -47,6 +47,12 @@ recorded parity-row positions** -- entirely offline, without booting a VM or run
   window this package targets. Post-sync deletions (`c5_snapraid/deleted_synced`) are correctly
   detected as *not* recoverable through this path -- see `tests/test_array_real_corpus.py`.
 
+## Check verdict of recovered blocks
+
+Every rebuilt `RecoveredBlock` (and `FileSpan`) has a `verdict` property from the same four strings as the other packages (`dissect.snapraid.array.VERDICTS`): `"block checksum verified"` where the rebuilt bytes match the content file's block hash, `"unverifiable rebuild"` for any other rebuild (single parity with no matching hash, or a partial block that cannot be hashed). A `"direct"` read is not a recovery and has `verdict` `None`; `PartialRecovery.rebuilds` lists the blocks that were rebuilt.
+
+The whole `PartialRecovery` result has a different, read-level value, `outcome` (`"normal"`, `"recovered"` or `"partial"`). Its old name `PartialRecovery.verdict` still works as a deprecated alias that emits a `DeprecationWarning`; it is not the per-block `verdict`.
+
 ## Layout
 
 - `dissect/snapraid/stream.py` -- SnapRAID's inverted-continuation-bit varint encoding

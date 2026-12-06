@@ -120,7 +120,7 @@ def test_tail_check_spans_are_rebuilt_byte_exact(survivors: tuple) -> None:
             path, truth, _ = files[disk]
             res = arr.recover_file_partial(disk, path)
             assert len(res.data) == len(truth)
-            assert res.verdict == "partial"
+            assert res.outcome == "partial"
             if span is None:  # a longer file on another missing disk covers every byte: nothing to rebuild
                 assert res.recovered == []
                 assert [(f.position, f.start, f.end) for f in res.failures] == [(0, 0, None)]
@@ -153,7 +153,7 @@ def test_within_limit_rebuild_is_hash_verified() -> None:
     with _build(files, {"d0", "d2"}) as arr:
         res = arr.recover_file_partial("d1", "fixture_1.bin")
         assert res.failures == []
-        assert res.verdict == "recovered"
+        assert res.outcome == "recovered"
         assert res.data == files["d1"][1]
         (rec,) = res.recovered
         assert (rec.source, rec.verified, rec.start, rec.end) == ("reconstructed", True, 0, None)
