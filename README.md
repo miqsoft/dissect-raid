@@ -4,11 +4,11 @@ Release of the Dissect extension from the paper *Recover What You Can, Report Wh
 
 ## Test it (about 2 minutes)
 
-Requires Python 3.10 or newer.
+Requires Python 3.10 to 3.14 (dissect.cstruct 4 does not import on 3.15).
 
 ```
 python3 -m venv .venv && . .venv/bin/activate
-SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 pip install pytest \
+SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 pip install pytest "backports.zstd; python_version<'3.14'" \
   -e ./dissect.volume -e ./dissect.btrfs -e ./dissect.extfs -e ./dissect.zfs -e ./dissect.snapraid
 for p in dissect.volume dissect.btrfs dissect.extfs dissect.zfs dissect.snapraid; do (cd $p && python -m pytest -q); done
 ```
@@ -17,7 +17,7 @@ Expected:
 
 | Package | Passed | Skipped |
 |---|---|---|
-| dissect.volume | 331 | 53 |
+| dissect.volume | 338 | 53 |
 | dissect.btrfs | 103 | 24 |
 | dissect.extfs | 28 | 0 |
 | dissect.zfs | 260 | 70 |
@@ -34,10 +34,27 @@ The skipped tests need the multi-GiB evaluation corpus, which is not included. I
 | `dissect.extfs/` | `66fb4f3` | ext4: fallback to verified backup superblocks and group descriptors | `CHANGES/dissect.extfs.patch` |
 | `dissect.zfs/` | `6045634` | New package: ZFS RAID-Z1/2/3, dRAID and mirror pools with partial reads | whole package |
 | `dissect.snapraid/` | `26499d1` | New package: SnapRAID content and parity files, parity rebuild | whole package |
+| `zfs-file-walk/` | `fd2f` | ZFS file walk from the surviving members: per-position read of RAID-Z data blocks past the redundancy limit | `zfs-file-walk/FD2F_PERPOS.patch` |
 
 The patches show our changes against upstream fox-it Dissect (`dissect.volume` d2da189, `dissect.btrfs` 0549eb0, `dissect.extfs` 3.15).
 
 Mapping ddrescue mapfiles to read errors and volume gaps to file offsets was done by the evaluation scripts. They are published with the dataset and the per-run results on Zenodo: https://zenodo.org/records/23224458
+
+## Upstream
+
+We are submitting these changes to fox-it Dissect one at a time, small fixes first. New interfaces and new packages start as an issue, so that the maintainers can decide on the design before we send code. This table links each issue or pull request once it is open.
+
+| Change | Package | Route | Status |
+|---|---|---|---|
+| Reads longer than one chunk return data of other chunks (RAID 4/5/6/10, also DDF) | dissect.volume | fix | found independently by another contributor, open as fox-it/dissect.volume#82 |
+| LVM RAID logical volumes | dissect.volume | feature | another contributor's fox-it/dissect.volume#84 reads intact volumes; our degraded reads with gap lists to follow once it is merged |
+| Intel IMSM metadata reader | dissect.volume | feature | planned |
+| Partial reads that return the readable bytes and a gap list (md, DDF, LVM) | dissect.volume | issue first: new read interface | planned |
+| Btrfs RAID1/10/5/6 degraded and partial reads, checksum-checked rebuilds | dissect.btrfs | issue first, then feature | planned |
+| ext4 fallback to verified backup superblocks and group descriptors | dissect.extfs | feature | planned |
+| ZFS RAID-Z, dRAID and mirror pools | dissect.zfs | issue first: fox-it/dissect.zfs exists but holds no code yet | planned |
+| SnapRAID | dissect.snapraid | issue first: new package | planned |
+| ZFS file walk from the surviving members | `zfs-file-walk/` | moves into dissect.zfs before it is submitted | not yet |
 
 ## Note
 

@@ -670,41 +670,44 @@ class RAID456Stream(AlignedStream):
         return length
 
     def _validate_disk_sizes(self) -> None:
-        """Sanity-check every present disk's claimed and actual size against its siblings.
+        """Refuse a set whose present disks differ in size when one of them is too short for the array.
 
         Catches the "disk recovered from an evidence image with its front truncated" case cleanly
-        and early (at construction time, before any read is attempted), via two cross-disk
-        consistency checks:
+        and early (at construction time, before any read is attempted). Every member of a RAID4/5/6
+        set holds the same number of stripe rows, so each present disk must provide
+        ``rows * stripe_size`` bytes from its start in the array. Two checks:
 
-        - **Claimed size**: every disk in a RAID4/5/6 set contributes an equally-sized data window
-          (parity is computed per-stripe across all members alike), so a *present* disk in
-          ``disk_map`` claiming a different ``.size`` than its peers is itself suspect.
-        - **Actual underlying length**: similarly, every disk's *underlying file-like object*
-          should physically be just as long as its peers'. A disk recovered from an evidence image
-          with some of its front sectors missing entirely still *claims* the same offset/size as
-          before, but its backing file is now physically shorter than its (otherwise identical)
-          siblings -- this is checked directly, comparing actual lengths against each other.
+        - **Claimed size**: the present disks claim different sizes (``dev.size``) and at least one
+          of them claims less than its start plus those rows.
+        - **Actual length**: the disks' underlying file-like objects differ in length and at least
+          one of them does not reach ``dev.offset`` plus that end. A disk recovered from an evidence
+          image with some of its front sectors missing still claims its original geometry, but its
+          file is now physically too short.
 
-        Both checks are deliberately relative (compared across sibling disks), not derived from
-        ``virtual_disk.size`` or from ``dev.offset + dev.size`` in isolation: different producers of
-        ``VirtualDisk``/``PhysicalDisk`` in this codebase use those fields with subtly different
-        conventions (e.g. MD's own superblock "size" field is documented as being per-component
-        rather than a total array size; Vinum's ``drive_size`` appears to describe the whole
-        physical device rather than the data past its own header offset), so neither is a safe
-        absolute invariant to check against -- but "this disk's peers in the same array are the
-        same size as it, and their files are actually as long as they claim" holds universally.
-        This means the check is only effective with at least 2 disks present in ``disk_map`` to
-        compare against each other; a lone surviving disk has no peer to be validated against here.
+        Disks of different sizes, or images of different lengths, are fine as long as each one covers
+        what the array needs: members of different sizes are normal (md and DDF use the smallest
+        member), and images often carry trailing space. File-like objects whose length cannot be
+        determined are not checked. A set whose disks all have the same size is never refused here;
+        reads past their end are reported as unavailable instead.
 
         This is deliberately *not* a content check: a same-size disk with corrupted-but-present
         content is not detectable here (see the class docstring).
 
         Raises:
-            RAIDError: If a disk's claimed size, or its underlying file-like object's actual
-                length, doesn't match its sibling disks'.
+            RAIDError: If the disks' claimed sizes, or their underlying file-like objects' actual
+                lengths, differ and one of them is too short for this array.
         """
+        stripe_size = self.virtual_disk.stripe_size
+        data_disks = self.virtual_disk.num_disks - self.max_degraded
+        if not stripe_size or data_disks <= 0:
+            return
+        rows = -(-self.virtual_disk.size // (data_disks * stripe_size))
+        needed = rows * stripe_size
+
         sizes = {idx: dev.size for idx, (_, dev) in self.disk_map.items()}
-        if len(set(sizes.values())) > 1:
+        if len(set(sizes.values())) > 1 and any(
+            dev.size < start + needed for start, dev in self.disk_map.values()
+        ):
             raise RAIDError(
                 f"Disks in RAID{self.level} set {self.virtual_disk.uuid} ({self.virtual_disk.name}) have "
                 f"inconsistent claimed sizes: {sizes}. This usually means one of the disk images is "
@@ -712,12 +715,14 @@ class RAID456Stream(AlignedStream):
             )
 
         actual_lengths = {}
-        for idx, (_, dev) in self.disk_map.items():
+        too_short = False
+        for idx, (start, dev) in self.disk_map.items():
             actual_length = self._try_get_length(dev)
             if actual_length is not None:
                 actual_lengths[idx] = actual_length
+                too_short = too_short or actual_length < dev.offset + start + needed
 
-        if len(set(actual_lengths.values())) > 1:
+        if len(set(actual_lengths.values())) > 1 and too_short:
             raise RAIDError(
                 f"Disks in RAID{self.level} set {self.virtual_disk.uuid} ({self.virtual_disk.name}) have "
                 f"inconsistent underlying file lengths: {actual_lengths}. This usually means one of the "
@@ -893,6 +898,11 @@ class RAID456Stream(AlignedStream):
         Reuses ``_get_stripe_read_info`` (one call per data slot, all landing on this same row) so
         every RAID4/5/6 layout variant it already implements gets this mapping for free, rather
         than re-deriving (and risking getting subtly wrong) the disk-index rotation per layout.
+
+        DDF layouts (``ROTATING_*``) number the Q coefficients differently: the syndrome runs over
+        all physical disks in order, with the P and Q positions counted as zero blocks, so a data
+        disk's coefficient is its physical disk index (Linux md, ``raid6_idx_to_slot`` with
+        ``ddf_layout``). For those layouts the returned "slot" is therefore the physical disk index.
         """
         stripe_size = self.virtual_disk.stripe_size
         data_disks = self.virtual_disk.num_disks - self.max_degraded
@@ -901,8 +911,8 @@ class RAID456Stream(AlignedStream):
         pd_idx = qd_idx = None
         for slot in range(data_disks):
             offset = (stripe * data_disks + slot) * stripe_size
-            _, _, disk_idx, pd_idx, qd_idx, _ = self._get_stripe_read_info(offset)
-            slot_to_disk[slot] = disk_idx
+            _, _, disk_idx, pd_idx, qd_idx, ddf_layout = self._get_stripe_read_info(offset)
+            slot_to_disk[disk_idx if ddf_layout else slot] = disk_idx
 
         return slot_to_disk, pd_idx, qd_idx
 
