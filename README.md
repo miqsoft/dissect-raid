@@ -58,4 +58,4 @@ We are submitting these changes to fox-it Dissect one at a time, small fixes fir
 
 ## Note
 
-This is the pinned release that produced the paper's results. It was prepared for double-blind review: history removed, and identifying paths, project names and internal labels removed from comments, messages and test names (some test files renamed). No code path was changed.
+The first commit (`59d09da`, Release snapshot) is the pinned code that produced the paper's results, together with the ZFS file walk (`c405fe3`). It was prepared for double-blind review: history removed, and identifying paths, project names and internal labels removed from comments, messages and test names (some test files renamed). That preparation changed no code path. Later commits change code: fixes for bugs found after the paper, and a check verdict on every rebuilt range (see the package READMEs). To reproduce the paper's numbers, check out the pinned commits.
