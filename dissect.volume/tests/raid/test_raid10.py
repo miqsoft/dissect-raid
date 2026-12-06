@@ -142,30 +142,44 @@ def test_degraded_fixture_disk_map_unaffected_by_mdadm_fail() -> None:
             fh.close()
 
 
-def test_partial_failed_fixture_silent_corruption_not_exposed_by_this_read_path() -> None:
+def test_partial_failed_fixture_silent_corruption_is_returned_unmarked() -> None:
     """Documents real, verified behavior of the ``partial_failed`` fixture (real byte corruption
-    injected on disk0, at the specific offset backing one fixture file -- see
+    injected on disk0, at the offset backing one fixture file -- see
     ``c1_mdadm_raid10_native_faults.py``'s own docstring: "silent single-copy corruption with zero
-    array awareness"): confirmed directly, comparing this fixture's full decoded array-level bytes
-    against the ``clean`` fixture's, that there are ZERO differing bytes anywhere in this specific
-    corpus build. This means ``_read_stripe_copy``'s primary-replica selection (see its docstring)
-    never happens to choose disk0 as the primary copy for the corrupted region in this build --
-    the corruption sits entirely on a mirror copy that a plain read never touches. ``read_partial``
-    has no way to detect this (no I/O error is ever raised for silently-wrong-but-present bytes),
-    so ``verdict == "normal"`` here is the CORRECT, expected outcome, not a false negative -- this
-    test exists to make that limitation explicit rather than leave it undiscovered.
+    array awareness"). In this corpus build, disk0 differs from the ``clean`` build in one 128 KiB
+    range, and disk0 holds the copy that a read uses there. A plain read and ``read_partial`` both
+    return the corrupted bytes, and ``read_partial`` reports ``verdict == "normal"``: RAID 10 has no
+    checksum, so nothing in the members can reveal a wrong-but-readable copy. This is the expected
+    outcome, not a false negative; the test makes the limitation explicit. The array is compared
+    in 64 MiB windows (it is 4 GiB).
     """
     vd_clean, fhs_clean = _open("clean")
     vd_pf, fhs_pf = _open("partial_failed")
     try:
-        clean_data = vd_clean.open().read(vd_clean.size)
+        assert vd_pf.size == vd_clean.size
+        clean_stream = vd_clean.open()
+        pf_plain = vd_pf.open()
         pf_stream = vd_pf.open()
-        result = pf_stream.read_partial(0, vd_pf.size)
+        window = 64 * 1024 * 1024
+        differing = []
+        for offset in range(0, vd_pf.size, window):
+            length = min(window, vd_pf.size - offset)
+            clean_stream.seek(offset)
+            clean_data = clean_stream.read(length)
+            pf_plain.seek(offset)
+            plain_data = pf_plain.read(length)
+            result = pf_stream.read_partial(offset, length)
 
-        assert result.verdict == "normal"
-        assert not result.failures
-        assert not result.recovered
-        assert result.data == clean_data
+            assert result.verdict == "normal", offset
+            assert not result.failures, offset
+            assert not result.recovered, offset
+            assert result.data == plain_data, offset
+            if result.data != clean_data:
+                differing += [offset + k for k in range(length) if result.data[k] != clean_data[k]]
+
+        # One contiguous 128 KiB range of corrupted bytes, returned without a mark.
+        assert len(differing) == 128 * 1024
+        assert differing[-1] - differing[0] + 1 == len(differing)
     finally:
         for fh in fhs_clean + fhs_pf:
             fh.close()
