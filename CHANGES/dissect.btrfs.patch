@@ -771,18 +771,21 @@ index 0000000..d842e70
 +    ms.excluded_inputs = [[i, excluded[i]] for i in sorted(excluded)]
 +    return changed
 diff --git a/dissect/btrfs/stream.py b/dissect/btrfs/stream.py
-index e5a24e4..0561e18 100644
+index e5a24e4..3b1feff 100644
 --- a/dissect/btrfs/stream.py
 +++ b/dissect/btrfs/stream.py
-@@ -4,6 +4,7 @@ import io
+@@ -2,8 +2,10 @@ from __future__ import annotations
+ 
+ import io
  import sys
++import warnings
  import zlib
  from bisect import bisect_right
 +from functools import cache
  from typing import TYPE_CHECKING, BinaryIO, NamedTuple
  from uuid import UUID
  
-@@ -34,6 +35,71 @@ if TYPE_CHECKING:
+@@ -34,6 +36,116 @@ if TYPE_CHECKING:
      from dissect.btrfs.btrfs import Btrfs
  
  
@@ -799,7 +802,30 @@ index e5a24e4..0561e18 100644
 +    reason: str
 +
 +
-+class RecoveredRange(NamedTuple):
++# Closed vocabulary of the check verdict every :class:`RecoveredRange` carries: how far the served
++# bytes could be checked. The other packages of this release use the same four strings.
++VERDICT_CHECKSUM_VERIFIED = "block checksum verified"  # matched the data checksum (csum tree)
++VERDICT_CROSS_CHECK_AGREES = "parity cross-check agrees"  # independent rebuilds agree
++VERDICT_UNVERIFIABLE_REBUILD = "unverifiable rebuild"  # rebuilt from parity, nothing left to check it
++VERDICT_UNVERIFIED_COPY = "unverified copy"  # served from another mirror copy no checksum checked
++VERDICTS = frozenset(
++    {
++        VERDICT_CHECKSUM_VERIFIED,
++        VERDICT_CROSS_CHECK_AGREES,
++        VERDICT_UNVERIFIABLE_REBUILD,
++        VERDICT_UNVERIFIED_COPY,
++    }
++)
++
++
++class _RecoveredRangeBase(NamedTuple):
++    offset: int
++    length: int
++    detail: str
++    verdict: str
++
++
++class RecoveredRange(_RecoveredRangeBase):
 +    """A byte range within a :meth:`ChunkStream.read_partial` request that came back correct but
 +    required RAID5/6 parity reconstruction, either because the targeted physical stripe was
 +    formally missing (``stripe.fh is None``), or because a present stripe's own read failed and
@@ -812,11 +838,21 @@ index e5a24e4..0561e18 100644
 +    ``.failures``) was a plain direct read off a present stripe -- the common "normal" case is
 +    deliberately not enumerated, to avoid this list growing as large as the read itself for the
 +    fully-healthy path.
++
++    ``verdict`` says how far the served bytes could be checked and is never empty: one of
++    :data:`VERDICTS`. A rebuild whose sector matches the csum tree is ``"block checksum verified"``;
++    one with no data checksum to check it (nodatasum, metadata, csum type not implemented, csum tree
++    unreadable, part of the sector unrecoverable) or with the check switched off
++    (``verify_csum=False``) is ``"unverifiable rebuild"``. ``detail`` is the free-text provenance.
++    Constructing a range with any other verdict raises ``ValueError``.
 +    """
 +
-+    offset: int
-+    length: int
-+    detail: str
++    __slots__ = ()
++
++    def __new__(cls, offset: int, length: int, detail: str, verdict: str) -> RecoveredRange:
++        if verdict not in VERDICTS:
++            raise ValueError(f"RecoveredRange verdict must be one of {sorted(VERDICTS)}, got {verdict!r}")
++        return super().__new__(cls, offset, length, detail, verdict)
 +
 +
 +class PartialRead(NamedTuple):
@@ -834,8 +870,8 @@ index e5a24e4..0561e18 100644
 +    recovered: list[RecoveredRange]
 +
 +    @property
-+    def verdict(self) -> str:
-+        """"normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
++    def outcome(self) -> str:
++        """The read-level outcome: "normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
 +        one byte was parity-reconstructed), or "partial" (some bytes unrecoverable -- see ``.failures``).
 +        """
 +        if self.failures:
@@ -843,6 +879,18 @@ index e5a24e4..0561e18 100644
 +        if self.recovered:
 +            return "recovered"
 +        return "normal"
++
++    @property
++    def verdict(self) -> str:
++        """Deprecated alias of :attr:`outcome`; emits a :class:`DeprecationWarning`. This is the read-level
++        outcome, NOT the per-range ``verdict`` of a :class:`RecoveredRange`.
++        """
++        warnings.warn(
++            "PartialRead.verdict is deprecated (it is the read-level outcome, not a range verdict); use .outcome",
++            DeprecationWarning,
++            stacklevel=2,
++        )
++        return self.outcome
 +
 +    def summary(self) -> str:
 +        total = len(self.data)
@@ -854,7 +902,7 @@ index e5a24e4..0561e18 100644
  class Stripe(NamedTuple):
      fh: BinaryIO
      offset: int
-@@ -50,6 +116,11 @@ class Chunk(NamedTuple):
+@@ -50,6 +162,11 @@ class Chunk(NamedTuple):
      sub_stripes: int
      data_stripes: int
      stripes: list[Stripe]
@@ -866,7 +914,7 @@ index e5a24e4..0561e18 100644
  
  
  class ChunkStream(AlignedStream):
-@@ -84,6 +155,11 @@ class ChunkStream(AlignedStream):
+@@ -84,6 +201,11 @@ class ChunkStream(AlignedStream):
  
          ncopies, nparity, tolerated_failures = BTRFS_RAID_ATTRIBUTES[chunk.type & BTRFS_BLOCK_GROUP_PROFILE_MASK]
          data_stripes = (chunk.num_stripes - nparity) // ncopies
@@ -878,7 +926,7 @@ index e5a24e4..0561e18 100644
  
          stripes = []
          missing_devices = 0
-@@ -92,9 +168,14 @@ class ChunkStream(AlignedStream):
+@@ -92,9 +214,14 @@ class ChunkStream(AlignedStream):
              dev_uuid = UUID(bytes=stripe.dev_uuid)
  
              if fh is None:
@@ -896,7 +944,7 @@ index e5a24e4..0561e18 100644
                      raise Error(f"Missing stripe disk for chunk offset {offset:#x}: {stripe.devid} ({dev_uuid})")
  
              stripe = Stripe(fh, stripe.offset, stripe.devid, dev_uuid)
-@@ -109,6 +190,9 @@ class ChunkStream(AlignedStream):
+@@ -109,6 +236,9 @@ class ChunkStream(AlignedStream):
              chunk.sub_stripes,
              data_stripes,
              stripes,
@@ -906,7 +954,7 @@ index e5a24e4..0561e18 100644
          )
  
          idx = bisect_right(self._chunk_offsets, offset)
-@@ -143,21 +227,7 @@ class ChunkStream(AlignedStream):
+@@ -143,21 +273,7 @@ class ChunkStream(AlignedStream):
                      stripe_num, stripe_idx, stripe_offset, stripe_remaining = _get_stripe_read_info(chunk, chunk_offset)
                      stripe_read = min(stripe_remaining, length)
  
@@ -929,7 +977,7 @@ index e5a24e4..0561e18 100644
  
                      offset += stripe_read
                      length -= stripe_read
-@@ -168,6 +238,387 @@ class ChunkStream(AlignedStream):
+@@ -168,6 +284,395 @@ class ChunkStream(AlignedStream):
  
          return b"".join(r)
  
@@ -1063,6 +1111,7 @@ index e5a24e4..0561e18 100644
 +        sector = fs.sector_size
 +        end = offset + length
 +        outcome: dict[int, tuple[str, str]] = {}  # sector start -> (kind, text)
++        verdicts = {"ok": VERDICT_CHECKSUM_VERIFIED, "unverified": VERDICT_UNVERIFIABLE_REBUILD}
 +
 +        for r in recovered:
 +            s = r.offset // sector * sector
@@ -1121,11 +1170,17 @@ index e5a24e4..0561e18 100644
 +                    failures.append(UnrecoverableRange(p, q - p, text))
 +                else:
 +                    detail = f"{r.detail}; {text}"
++                    verdict = verdicts[kind]
 +                    last = new_recovered[-1] if new_recovered else None
-+                    if last is not None and last.offset + last.length == p and last.detail == detail:
-+                        new_recovered[-1] = RecoveredRange(last.offset, last.length + (q - p), detail)
++                    if (
++                        last is not None
++                        and last.offset + last.length == p
++                        and last.detail == detail
++                        and last.verdict == verdict
++                    ):
++                        new_recovered[-1] = RecoveredRange(last.offset, last.length + (q - p), detail, verdict)
 +                    else:
-+                        new_recovered.append(RecoveredRange(p, q - p, detail))
++                        new_recovered.append(RecoveredRange(p, q - p, detail, verdict))
 +                p = q
 +        return new_recovered
 +
@@ -1200,7 +1255,8 @@ index e5a24e4..0561e18 100644
 +
 +    buf[pos - base : pos - base + length] = data
 +    if detail is not None:
-+        recovered.append(RecoveredRange(pos, length, detail))
++        # parity rebuild; read_partial's csum check (_verify_rebuilt) upgrades this where a checksum matches
++        recovered.append(RecoveredRange(pos, length, detail, VERDICT_UNVERIFIABLE_REBUILD))
 +
 +
 +def _split_span(
@@ -1317,7 +1373,7 @@ index e5a24e4..0561e18 100644
  
  def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int]:
      # Reference: __btrfs_map_block
-@@ -183,8 +634,15 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
+@@ -183,8 +688,15 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
          # We don't care from which duplicate we read
          stripe_idx = 0
      elif chunk.type & BTRFS_BLOCK_GROUP.RAID10:
@@ -1333,7 +1389,7 @@ index e5a24e4..0561e18 100644
      elif chunk.type & BTRFS_BLOCK_GROUP_RAID56_MASK:
          stripe_num, stripe_idx = divmod(stripe_num, chunk.data_stripes)
          stripe_idx = (stripe_num + stripe_idx) % chunk.num_stripes
-@@ -199,6 +657,317 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
+@@ -199,6 +711,317 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
      return stripe_num, stripe_idx, stripe_offset, stripe_remaining
  
  
@@ -2572,7 +2628,7 @@ index 0000000..3f6bae8
 +    assert bytes(patched) == gt[: n_rows * row_width]
 diff --git b/tests/test_raid56_heterogeneous_real_corpus.py b/tests/test_raid56_heterogeneous_real_corpus.py
 new file mode 100644
-index 0000000..63fe270
+index 0000000..95e58e6
 --- /dev/null
 +++ b/tests/test_raid56_heterogeneous_real_corpus.py
 @@ -0,0 +1,516 @@
@@ -2869,7 +2925,7 @@ index 0000000..63fe270
 +    result = heterogeneous_stream.read_partial(0, ROWS_PER_RANGE * rw)
 +    assert not result.failures
 +    assert not result.recovered
-+    assert result.verdict == "normal"
++    assert result.outcome == "normal"
 +    assert result.data == _ground_truth_slice(real_bigfile, 0, ROWS_PER_RANGE * rw)
 +
 +
@@ -2941,7 +2997,7 @@ index 0000000..63fe270
 +    assert sum(f.length for f in c_failures) < (c[1] - c[0]), (
 +        "expected read_partial to still recover part of range C, not lose all of it"
 +    )
-+    assert result.verdict == "partial"
++    assert result.outcome == "partial"
 +
 +
 +def test_read_partial_middle_bad_range_with_good_only_on_one_side(
@@ -2975,7 +3031,7 @@ index 0000000..63fe270
 +    assert sum(f.length for f in c_failures) < (c[1] - c[0]), (
 +        "expected read_partial to still recover part of range C, not lose all of it"
 +    )
-+    assert result.verdict == "partial"
++    assert result.outcome == "partial"
 +
 +
 +# --- (d): the present-but-OSError fallback, distinct from formally-missing --- #
@@ -3081,7 +3137,7 @@ index 0000000..63fe270
 +    rw = real_bigfile.row_width
 +    flaky_start, flaky_end = _FLAKY_LOCAL_ROWS[0] * rw, _FLAKY_LOCAL_ROWS[1] * rw
 +    assert result.recovered, "expected at least one reconstructed range from the flaky-stripe fallback"
-+    assert result.verdict == "recovered"
++    assert result.outcome == "recovered"
 +    for r in result.recovered:
 +        assert flaky_start <= r.offset <= flaky_end - r.length, (
 +            f"recovered range {r} leaked outside the flaky local-row window [{flaky_start}:{flaky_end})"
@@ -3651,6 +3707,154 @@ index 0000000..5941396
 +    assert res.failures == []
 +    assert res.data == gt
 +    assert res.recovered and all("csum verified" in r.detail for r in res.recovered)
+diff --git b/tests/test_rebuild_verdict.py b/tests/test_rebuild_verdict.py
+new file mode 100644
+index 0000000..cf534fa
+--- /dev/null
++++ b/tests/test_rebuild_verdict.py
+@@ -0,0 +1,142 @@
++"""Every parity-rebuilt range of ``ChunkStream.read_partial`` carries a check verdict.
++
++``RecoveredRange.verdict`` is one of ``"block checksum verified"`` (the rebuilt sector matched the
++data checksum), ``"unverifiable rebuild"`` (nothing left to check it: no data checksum, a csum type
++that is not implemented, the check switched off, no filesystem to ask) or the two verdicts the
++sibling packages use. It is never empty. Hand-built in-memory chunks with a stand-in for the
++filesystem's checksum lookup.
++"""
++
++from __future__ import annotations
++
++import pytest
++
++from dissect.btrfs.stream import (
++    VERDICT_CHECKSUM_VERIFIED,
++    VERDICT_UNVERIFIABLE_REBUILD,
++    VERDICTS,
++    PartialRead,
++    RecoveredRange,
++    UnrecoverableRange,
++)
++
++from .test_raid56_recovery import STRIPE_LENGTH, _build_raid_chunk, _drop_devices, _flatten, _make_stream
++
++SECTOR = 16
++
++
++class _FakeFS:
++    """Stand-in for :class:`Btrfs`: ``verify_data_sector`` compares with known bytes, except for the
++    sectors in ``nodatasum`` (``None``: no checksum) and ``stale`` (``False``: mismatch)."""
++
++    sector_size = SECTOR
++
++    def __init__(self, truth: bytes, nodatasum: frozenset[int] = frozenset(), stale: frozenset[int] = frozenset()):
++        self.truth = truth
++        self.nodatasum = nodatasum
++        self.stale = stale
++
++    def verify_data_sector(self, logical: int, data: bytes) -> bool | None:
++        if logical in self.nodatasum:
++            return None
++        if logical in self.stale:
++            return False
++        return data == self.truth[logical : logical + len(data)]
++
++    def csum_unverified_reason(self, logical: int) -> str:
++        return "unverified: no data checksum for this sector (nodatasum or not a checksummed extent)"
++
++
++def _degraded(nparity: int, missing: int, fs: type | None = None, **fs_kwargs):
++    chunk, _fhs, original = _build_raid_chunk(data_stripes=3, nparity=nparity, num_rows=4, seed=7)
++    expected = _flatten(original)
++    stream = _make_stream(_drop_devices(chunk, [missing]))
++    if fs is not None:
++        stream.btrfs = fs(expected, **fs_kwargs)
++    return stream, expected, chunk.length
++
++
++@pytest.mark.parametrize("nparity", [1, 2])
++@pytest.mark.parametrize("missing", [0, 1, 2, 3])
++def test_no_filesystem_to_ask_is_an_unverifiable_rebuild(nparity: int, missing: int) -> None:
++    stream, expected, length = _degraded(nparity, missing)
++    res = stream.read_partial(0, length)
++    assert res.data == expected
++    assert res.recovered
++    assert {r.verdict for r in res.recovered} == {VERDICT_UNVERIFIABLE_REBUILD}
++    assert all(isinstance(r, RecoveredRange) for r in res.recovered)
++
++
++@pytest.mark.parametrize("nparity", [1, 2])
++def test_csum_matching_rebuild_is_block_checksum_verified(nparity: int) -> None:
++    stream, expected, length = _degraded(nparity, 1, _FakeFS)
++    res = stream.read_partial(0, length)
++    assert res.data == expected
++    assert not res.failures
++    assert res.recovered
++    assert {r.verdict for r in res.recovered} == {VERDICT_CHECKSUM_VERIFIED}
++    assert all(r.detail.endswith("csum verified") for r in res.recovered)  # the free text is unchanged
++
++
++def test_check_switched_off_is_an_unverifiable_rebuild() -> None:
++    stream, expected, length = _degraded(1, 1, _FakeFS)
++    res = stream.read_partial(0, length, verify_csum=False)
++    assert res.data == expected
++    assert {r.verdict for r in res.recovered} == {VERDICT_UNVERIFIABLE_REBUILD}
++
++
++def test_nodatasum_sectors_are_unverifiable_and_checked_ones_are_verified() -> None:
++    """Sectors with no data checksum next to checksummed ones: each range keeps its own verdict and
++    adjacent ranges with different verdicts are not merged."""
++    nodatasum = frozenset(range(0, 4 * STRIPE_LENGTH, 2 * SECTOR))  # every other sector
++    stream, expected, length = _degraded(1, 1, _FakeFS, nodatasum=nodatasum)
++    res = stream.read_partial(0, length)
++    assert res.data == expected
++    assert not res.failures
++    by_verdict: dict[str, int] = {}
++    for r in res.recovered:
++        by_verdict[r.verdict] = by_verdict.get(r.verdict, 0) + r.length
++        assert r.verdict in VERDICTS
++        # a range lies wholly in sectors of one verdict
++        sectors = range(r.offset // SECTOR * SECTOR, r.offset + r.length, SECTOR)
++        assert len({(s in nodatasum) for s in sectors}) == 1
++        assert (r.verdict == VERDICT_UNVERIFIABLE_REBUILD) == (sectors[0] in nodatasum)
++    assert set(by_verdict) == {VERDICT_CHECKSUM_VERIFIED, VERDICT_UNVERIFIABLE_REBUILD}
++    for a, b in zip(res.recovered, res.recovered[1:]):
++        assert not (a.offset + a.length == b.offset and a.verdict == b.verdict and a.detail == b.detail)
++
++
++def test_csum_mismatch_becomes_a_gap_not_a_range() -> None:
++    stream, expected, length = _degraded(1, 1, _FakeFS)
++    bad = stream.read_partial(0, length).recovered[0].offset // SECTOR * SECTOR  # a rebuilt sector
++    stream.btrfs.stale = frozenset({bad})
++    res = stream.read_partial(0, length)
++    assert [(f.offset, f.length) for f in res.failures] == [(bad, SECTOR)]
++    assert isinstance(res.failures[0], UnrecoverableRange)
++    assert all(not (r.offset <= bad < r.offset + r.length) for r in res.recovered)
++    assert all(r.verdict in VERDICTS for r in res.recovered)
++
++
++def test_a_recovered_range_cannot_be_built_without_a_verdict() -> None:
++    for bad in ("", None, "csum verified"):
++        with pytest.raises(ValueError, match="verdict"):
++            RecoveredRange(0, 16, "detail", bad)
++    with pytest.raises(TypeError):
++        RecoveredRange(0, 16, "detail")  # type: ignore[call-arg]
++
++
++def test_read_level_outcome_and_deprecated_verdict_alias() -> None:
++    """``PartialRead.outcome`` is the read-level normal/recovered/partial value; ``.verdict`` on the whole
++    result is only a deprecated alias of it (and is not the per-range ``RecoveredRange.verdict``)."""
++    rec = RecoveredRange(0, 4, "d", VERDICT_UNVERIFIABLE_REBUILD)
++    fail = UnrecoverableRange(4, 4, "r")
++    cases = [
++        (PartialRead(b"x", [], []), "normal"),
++        (PartialRead(b"x", [], [rec]), "recovered"),
++        (PartialRead(b"x", [fail], [rec]), "partial"),
++    ]
++    for res, expected in cases:
++        assert res.outcome == expected
++        with pytest.warns(DeprecationWarning, match="use .outcome"):
++            assert res.verdict == expected
++    assert rec.verdict == VERDICT_UNVERIFIABLE_REBUILD  # the per-range verdict is unchanged
 diff --git b/tests/test_sector_damage_mirrors.py b/tests/test_sector_damage_mirrors.py
 new file mode 100644
 index 0000000..e7801e6

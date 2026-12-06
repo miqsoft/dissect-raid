@@ -8,6 +8,67 @@ index 2e944b3..619f216 100644
  .tox/
 +.venv/
 +.ruff_cache/
+diff --git a/README.md a/README.md
+deleted file mode 100644
+index 2dcb992..0000000
+--- a/README.md
++++ /dev/null
+@@ -1,55 +0,0 @@
+-# dissect.volume
+-
+-A Dissect module implementing a parser for different disk volume and partition systems, for example LVM2, GPT and MBR.
+-For more information, please see [the documentation](https://docs.dissect.tools/en/latest/projects/dissect.volume/index.html).
+-
+-## Requirements
+-
+-This project is part of the Dissect framework and requires Python.
+-
+-Information on the supported Python versions can be found in the Getting Started section of [the documentation](https://docs.dissect.tools/en/latest/index.html#getting-started).
+-
+-## Installation
+-
+-`dissect.volume` is available on [PyPI](https://pypi.org/project/dissect.volume/).
+-
+-```bash
+-pip install dissect.volume
+-```
+-
+-This module is also automatically installed if you install the `dissect` package.
+-
+-## Build and test instructions
+-
+-This project uses `tox` to build source and wheel distributions. Run the following command from the root folder to build
+-these:
+-
+-```bash
+-tox -e build
+-```
+-
+-The build artifacts can be found in the `dist/` directory.
+-
+-`tox` is also used to run linting and unit tests in a self-contained environment. To run both linting and unit tests
+-using the default installed Python version, run:
+-
+-```bash
+-tox
+-```
+-
+-For a more elaborate explanation on how to build and test the project, please see [the
+-documentation](https://docs.dissect.tools/en/latest/contributing/tooling.html).
+-
+-## Contributing
+-
+-The Dissect project encourages any contribution to the codebase. To make your contribution fit into the project, please
+-refer to [the development guide](https://docs.dissect.tools/en/latest/contributing/developing.html).
+-
+-## Copyright and license
+-
+-Dissect is released as open source by Fox-IT (<https://www.fox-it.com>) part of NCC Group Plc
+-(<https://www.nccgroup.com>).
+-
+-Developed by the Dissect Team (<dissect@fox-it.com>) and made available at <https://github.com/fox-it/dissect>.
+-
+-License terms: AGPL3 (<https://www.gnu.org/licenses/agpl-3.0.html>). For more information, see the LICENSE file.
 diff --git a/dissect/volume/ddf/ddf.py b/dissect/volume/ddf/ddf.py
 index 7dcb0b1..698d990 100644
 --- a/dissect/volume/ddf/ddf.py
@@ -486,10 +547,10 @@ index 8eb3c46..5444602 100644
 +
 +class IMSMMemberSetError(MemberSetError, IMSMError):
 +    """A :class:`MemberSetError` from the IMSM reader. It is also an :class:`IMSMError`, as that reader raised before."""
-diff --git a/dissect/volume/imsm/__init__.py b/dissect/volume/imsm/__init__.py
+diff --git b/dissect/volume/imsm/__init__.py b/dissect/volume/imsm/__init__.py
 new file mode 100644
 index 0000000..e69de29
-diff --git a/dissect/volume/imsm/c_imsm.py b/dissect/volume/imsm/c_imsm.py
+diff --git b/dissect/volume/imsm/c_imsm.py b/dissect/volume/imsm/c_imsm.py
 new file mode 100644
 index 0000000..4f179c6
 --- /dev/null
@@ -619,7 +680,7 @@ index 0000000..4f179c6
 +MPB_SIGNATURE = b"Intel Raid ISM Cfg Sig. "
 +SECTOR_SIZE = 512
 +IMSM_ORD_REBUILD = 1 << 24
-diff --git a/dissect/volume/imsm/imsm.py b/dissect/volume/imsm/imsm.py
+diff --git b/dissect/volume/imsm/imsm.py b/dissect/volume/imsm/imsm.py
 new file mode 100644
 index 0000000..9656302
 --- /dev/null
@@ -1068,7 +1129,7 @@ index 0000000..9656302
 +            f"<IMSMVirtualDisk name={self.name!r} level={int(self.level)} members={self.num_disks} "
 +            f"chunk={self.stripe_size} size={self.size} present={sorted(self.disk_map)}>"
 +        )
-diff --git a/dissect/volume/imsm/infer.py b/dissect/volume/imsm/infer.py
+diff --git b/dissect/volume/imsm/infer.py b/dissect/volume/imsm/infer.py
 new file mode 100644
 index 0000000..c3e0c6d
 --- /dev/null
@@ -2097,7 +2158,7 @@ index 17ba161..54f9080 100644
      fh: BinaryIO, ctype: type[c_lvm.disk_locn | c_lvm.raw_locn]
  ) -> list[c_lvm.disk_locn | c_lvm.raw_locn]:
 diff --git a/dissect/volume/md/md.py b/dissect/volume/md/md.py
-index 6d9ecf4..bee7127 100644
+index 6d9ecf4..d11a6dc 100644
 --- a/dissect/volume/md/md.py
 +++ b/dissect/volume/md/md.py
 @@ -1,56 +1,319 @@
@@ -2483,7 +2544,7 @@ index 6d9ecf4..bee7127 100644
          else:
              raise ValueError(
                  "Invalid MD RAID configuration: No valid RAID level found for the reference disk, found: %d",
-@@ -74,9 +378,246 @@ class MDVirtualDisk(VirtualDisk):
+@@ -74,9 +378,247 @@ class MDVirtualDisk(VirtualDisk):
              reference_disk.layout,
              reference_disk.chunk_size,
              reference_disk.raid_disks,
@@ -2620,7 +2681,7 @@ index 6d9ecf4..bee7127 100644
 +      reconstructed with, a served stale member (empty unless ``allow_stale`` re-admitted one).
 +    - ``read_partial``/``failure_ranges``: every failure range names the excluded stale member(s)
 +      whose absence it depends on; with ``allow_stale`` the result's ``stale`` lists the served
-+      ranges and ``verdict`` is ``"stale_served"`` when that is the only thing to report.
++      ranges and ``outcome`` is ``"stale_served"`` when that is the only thing to report.
 +    - ``read``: an error raised because a stale member was left out names it.
 +    """
 +    left_out = {item.raid_disk: item for item in stale if not item.served}
@@ -2723,15 +2784,16 @@ index 6d9ecf4..bee7127 100644
 +        return self
 +
 +    @property
-+    def verdict(self) -> str:
++    def outcome(self) -> str:
++        """As :attr:`PartialRead.outcome`, plus ``"stale_served"`` when ranges came from a stale member and nothing failed."""
 +        if not self.failures and self.stale:
 +            return "stale_served"
-+        return super().verdict
++        return super().outcome
 +
  
  class MDPhysicalDisk(PhysicalDisk):
      """Parse metadata from an MD device.
-@@ -108,6 +649,8 @@ class MDPhysicalDisk(PhysicalDisk):
+@@ -108,6 +650,8 @@ class MDPhysicalDisk(PhysicalDisk):
              self.chunk_size = self.chunk_sectors * SECTOR_SIZE
              self.data_offset = self.sb.data_offset
              self.data_size = self.sb.data_size
@@ -2740,7 +2802,7 @@ index 6d9ecf4..bee7127 100644
              self.dev_number = self.sb.dev_number
              self.device_uuid = UUID(bytes_le=self.sb.device_uuid)
  
-@@ -127,6 +670,8 @@ class MDPhysicalDisk(PhysicalDisk):
+@@ -127,6 +671,8 @@ class MDPhysicalDisk(PhysicalDisk):
              self.chunk_sectors = self.chunk_size // SECTOR_SIZE
              self.data_offset = 0
              self.data_size = sb_offset
@@ -2749,7 +2811,7 @@ index 6d9ecf4..bee7127 100644
              self.dev_number = self.sb.this_disk.number
              self.device_uuid = None
              self.raid_disk = self.sb.disks[self.dev_number].raid_disk
-@@ -138,6 +683,11 @@ class MDPhysicalDisk(PhysicalDisk):
+@@ -138,6 +684,11 @@ class MDPhysicalDisk(PhysicalDisk):
          self.raid_disks = self.sb.raid_disks
          self.sectors = self.data_size
  
@@ -2761,7 +2823,7 @@ index 6d9ecf4..bee7127 100644
          super().__init__(fh, self.data_offset * SECTOR_SIZE, self.data_size * SECTOR_SIZE)
  
  
-@@ -184,6 +734,55 @@ def find_super_block(fh: BinaryIO) -> tuple[int | None, int | None, int | None]:
+@@ -184,6 +735,55 @@ def find_super_block(fh: BinaryIO) -> tuple[int | None, int | None, int | None]:
      return None, None, None
  
  
@@ -2967,10 +3029,17 @@ index 55d1c6a..8928ff9 100644
  
  class PhysicalDisk:
 diff --git a/dissect/volume/raid/stream.py b/dissect/volume/raid/stream.py
-index 2d1edeb..24fc9e9 100644
+index 2d1edeb..28da71f 100644
 --- a/dissect/volume/raid/stream.py
 +++ b/dissect/volume/raid/stream.py
-@@ -11,6 +11,82 @@ if TYPE_CHECKING:
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ 
++import warnings
+ from enum import IntEnum
+ from typing import TYPE_CHECKING, NamedTuple
+ 
+@@ -11,6 +12,82 @@ if TYPE_CHECKING:
      from dissect.volume.raid.raid import DiskMap, PhysicalDisk, VirtualDisk
  
  
@@ -3053,7 +3122,7 @@ index 2d1edeb..24fc9e9 100644
  class Level(IntEnum):
      """RAID level identifiers."""
  
-@@ -71,22 +147,168 @@ class Zone(NamedTuple):
+@@ -71,22 +148,217 @@ class Zone(NamedTuple):
      devices: DiskMap
  
  
@@ -3070,7 +3139,30 @@ index 2d1edeb..24fc9e9 100644
 +    reason: str
 +
 +
-+class RecoveredRange(NamedTuple):
++# Closed vocabulary of the check verdict every :class:`RecoveredRange` carries: how far the served
++# bytes could be checked. Other packages of this release use the same four strings.
++VERDICT_CHECKSUM_VERIFIED = "block checksum verified"  # matched a format checksum/hash
++VERDICT_CROSS_CHECK_AGREES = "parity cross-check agrees"  # independent rebuilds agree (RAID6 P == Q)
++VERDICT_UNVERIFIABLE_REBUILD = "unverifiable rebuild"  # rebuilt from parity, nothing left to check it
++VERDICT_UNVERIFIED_COPY = "unverified copy"  # served from another mirror copy no checksum checked
++VERDICTS = frozenset(
++    {
++        VERDICT_CHECKSUM_VERIFIED,
++        VERDICT_CROSS_CHECK_AGREES,
++        VERDICT_UNVERIFIABLE_REBUILD,
++        VERDICT_UNVERIFIED_COPY,
++    }
++)
++
++
++class _RecoveredRangeBase(NamedTuple):
++    offset: int
++    length: int
++    detail: str
++    verdict: str
++
++
++class RecoveredRange(_RecoveredRangeBase):
 +    """A byte range within a :meth:`RAID456Stream.read_partial` request that came back correct but
 +    required parity reconstruction, either because ``dd_idx`` was missing from ``disk_map``, or
 +    because a present disk's own read failed and reconstruction was used as a fallback.
@@ -3079,11 +3171,19 @@ index 2d1edeb..24fc9e9 100644
 +    A range NOT recorded here (and not in ``.failures``) was a plain direct read off a healthy disk --
 +    the common "normal" case is deliberately not enumerated, to avoid this list growing as large as
 +    the read itself for the fully-healthy path.
++
++    ``verdict`` says how far the served bytes could be checked and is never empty: one of
++    :data:`VERDICTS` (``"block checksum verified"``, ``"parity cross-check agrees"``,
++    ``"unverifiable rebuild"``, ``"unverified copy"``). ``detail`` is the free-text provenance.
++    Constructing a range with any other verdict raises ``ValueError``.
 +    """
 +
-+    offset: int
-+    length: int
-+    detail: str
++    __slots__ = ()
++
++    def __new__(cls, offset: int, length: int, detail: str, verdict: str) -> RecoveredRange:
++        if verdict not in VERDICTS:
++            raise ValueError(f"RecoveredRange verdict must be one of {sorted(VERDICTS)}, got {verdict!r}")
++        return super().__new__(cls, offset, length, detail, verdict)
 +
 +
 +class PartialRead(NamedTuple):
@@ -3100,8 +3200,8 @@ index 2d1edeb..24fc9e9 100644
 +    recovered: list[RecoveredRange]
 +
 +    @property
-+    def verdict(self) -> str:
-+        """"normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
++    def outcome(self) -> str:
++        """The read-level outcome: "normal" (no failures, no reconstruction), "recovered" (fully recovered, but at least
 +        one byte was parity-reconstructed), or "partial" (some bytes unrecoverable -- see ``.failures``).
 +        """
 +        if self.failures:
@@ -3109,6 +3209,18 @@ index 2d1edeb..24fc9e9 100644
 +        if self.recovered:
 +            return "recovered"
 +        return "normal"
++
++    @property
++    def verdict(self) -> str:
++        """Deprecated alias of :attr:`outcome`; emits a :class:`DeprecationWarning`. This is the read-level
++        outcome, NOT the per-range ``verdict`` of a :class:`RecoveredRange`.
++        """
++        warnings.warn(
++            "PartialRead.verdict is deprecated (it is the read-level outcome, not a range verdict); use .outcome",
++            DeprecationWarning,
++            stacklevel=2,
++        )
++        return self.outcome
 +
 +    def summary(self) -> str:
 +        total = len(self.data)
@@ -3143,8 +3255,14 @@ index 2d1edeb..24fc9e9 100644
 +    """Append ``item`` (an :class:`UnrecoverableRange` or :class:`RecoveredRange`) to ``ranges``, extending
 +    the last entry instead when it ends exactly where ``item`` starts. The first entry's reason/detail is
 +    kept (the convention of ``RAID456Stream._read_span_partial``), so a sector-by-sector retry does not
-+    turn one bad run into hundreds of 512-byte entries."""
-+    if ranges and ranges[-1].offset + ranges[-1].length == item.offset and type(ranges[-1]) is type(item):
++    turn one bad run into hundreds of 512-byte entries. Two recovered ranges with different verdicts are
++    never merged."""
++    if (
++        ranges
++        and ranges[-1].offset + ranges[-1].length == item.offset
++        and type(ranges[-1]) is type(item)
++        and getattr(ranges[-1], "verdict", None) == getattr(item, "verdict", None)
++    ):
 +        ranges[-1] = ranges[-1]._replace(length=ranges[-1].length + item.length)
 +    else:
 +        ranges.append(item)
@@ -3226,7 +3344,7 @@ index 2d1edeb..24fc9e9 100644
          num_strip_zones = 0
          for idx1, (_, dev1) in self.disk_map.items():
              rounded_sizes[dev1] = (dev1.size // stripe_size) * stripe_size
-@@ -149,26 +371,47 @@ class RAID0Stream(AlignedStream):
+@@ -149,26 +421,47 @@ class RAID0Stream(AlignedStream):
                  return zone, offset
          return None, None
  
@@ -3288,7 +3406,7 @@ index 2d1edeb..24fc9e9 100644
              read_length = min(length, stripe_remaining)
  
              offset_on_disk = device.offset + device_start + offset_in_device
-@@ -180,9 +423,224 @@ class RAID0Stream(AlignedStream):
+@@ -180,9 +473,224 @@ class RAID0Stream(AlignedStream):
  
          return b"".join(result)
  
@@ -3514,7 +3632,7 @@ index 2d1edeb..24fc9e9 100644
  
      def __init__(self, virtual_disk: VirtualDisk):
          self.virtual_disk = virtual_disk
-@@ -191,11 +649,86 @@ class RAID456Stream(AlignedStream):
+@@ -191,11 +699,86 @@ class RAID456Stream(AlignedStream):
          self.max_degraded = 2 if self.level == 6 else 1
  
          self.disk_map = self.virtual_disk.disk_map
@@ -3603,7 +3721,7 @@ index 2d1edeb..24fc9e9 100644
      def _get_stripe_read_info(self, offset: int) -> tuple[int, int, int, int, int | None]:
          """Calculate the stripe, offset in the stripe, data disk, parity disk and "Q" parity disk for a given sector."""
          # Reference: raid5_compute_sector
-@@ -352,27 +885,910 @@ class RAID456Stream(AlignedStream):
+@@ -352,27 +935,920 @@ class RAID456Stream(AlignedStream):
  
          return stripe, offset_in_stripe, dd_idx, pd_idx, qd_idx, ddf_layout
  
@@ -4141,7 +4259,7 @@ index 2d1edeb..24fc9e9 100644
 +            detail = f"disk {dd_idx} missing from disk_map"
 +
 +        try:
-+            block, check = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
++            block, check, verdict = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
 +        except (RAIDError, OSError) as e:
 +            if can_split:
 +                self._split_span(pos, length, base, buf, failures, recovered, level)
@@ -4150,7 +4268,7 @@ index 2d1edeb..24fc9e9 100644
 +            return
 +
 +        buf[pos - base : pos - base + length] = block
-+        recovered.append(RecoveredRange(pos, length, f"{detail}; {check}"))
++        recovered.append(RecoveredRange(pos, length, f"{detail}; {check}", verdict))
 +
 +    def _split_span(
 +        self,
@@ -4197,13 +4315,13 @@ index 2d1edeb..24fc9e9 100644
 +        offset_in_device = stripe * stripe_size + offset_in_stripe
 +
 +        if dd_idx not in self.disk_map:
-+            block, check = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
++            block, check, _ = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
 +            return block, f"disk {dd_idx} missing from disk_map; {check}"
 +
 +        try:
 +            return self._read_disk_block(dd_idx, offset_in_device, length), None
 +        except OSError as ose:
-+            block, check = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
++            block, check, _ = self._reconstruct_checked(dd_idx, pd_idx, qd_idx, offset_in_device, length)
 +            return block, f"read of disk {dd_idx} failed ({ose}), reconstructed; {check}"
 +
 +    def _reconstruct_checked(
@@ -4213,8 +4331,11 @@ index 2d1edeb..24fc9e9 100644
 +        qd_idx: int | None,
 +        offset_in_device: int,
 +        length: int,
-+    ) -> tuple[bytes, str]:
++    ) -> tuple[bytes, str, str]:
 +        """Rebuild ``dd_idx`` at this span and say how far the rebuild could be checked.
++
++        Returns ``(bytes, check, verdict)``: ``check`` is the free-text note appended to the range's
++        detail, ``verdict`` the matching member of :data:`VERDICTS`.
 +
 +        RAID6 with every other member readable here (so P and Q are both available for ONE unknown):
 +        the span is rebuilt from P and, independently, from Q. Equal -> served, check "P and Q
@@ -4236,15 +4357,19 @@ index 2d1edeb..24fc9e9 100644
 +                        f"{PARITY_INCONSISTENT}: P and Q rebuilds disagree (disk {dd_idx}, device offset "
 +                        f"{offset_in_device} +{length}: {n_diff} of {length} bytes differ)"
 +                    )
-+                return via_p, "P and Q rebuilds agree"
++                return via_p, "P and Q rebuilds agree", VERDICT_CROSS_CHECK_AGREES
 +
 +        try:
 +            block = self._reconstruct_block(dd_idx, pd_idx, qd_idx, offset_in_device, length)
 +        except (RAIDError, OSError):
 +            block = self._reconstruct_probed(dd_idx, pd_idx, qd_idx, offset_in_device, length)
 +        if self.level == 6:
-+            return block, "unverified: a second member is unavailable here, no independent parity to cross-check"
-+        return block, "unverified: single parity, a stale P cannot be detected"
++            return (
++                block,
++                "unverified: a second member is unavailable here, no independent parity to cross-check",
++                VERDICT_UNVERIFIABLE_REBUILD,
++            )
++        return block, "unverified: single parity, a stale P cannot be detected", VERDICT_UNVERIFIABLE_REBUILD
 +
 +    def _pq_rebuilds(
 +        self, dd_idx: int, pd_idx: int, qd_idx: int, offset_in_device: int, length: int
@@ -4486,7 +4611,10 @@ index 2d1edeb..24fc9e9 100644
 +            if role != primary:
 +                recovered.append(
 +                    RecoveredRange(
-+                        pos, step, f"primary role {primary} unavailable/unreadable, used mirror copy on role {role}"
++                        pos,
++                        step,
++                        f"primary role {primary} unavailable/unreadable, used mirror copy on role {role}",
++                        VERDICT_UNVERIFIED_COPY,
 +                    )
 +                )
 +            return True
@@ -4519,7 +4647,7 @@ index 2d1edeb..24fc9e9 100644
  
  class RAID10Stream(AlignedStream):
      """Implements a stream on a RAID10 set."""
-@@ -417,16 +1833,188 @@ class RAID10Stream(AlignedStream):
+@@ -417,16 +1893,190 @@ class RAID10Stream(AlignedStream):
  
              if self.far_offset:
                  stripe *= self.far_copies
@@ -4653,6 +4781,7 @@ index 2d1edeb..24fc9e9 100644
 +                                    pos + p,
 +                                    step,
 +                                    f"primary device {dev} unavailable/unreadable, used mirror copy on device {sdev}",
++                                    VERDICT_UNVERIFIED_COPY,
 +                                ),
 +                            )
 +                    failures.extend(sfail)
@@ -4665,6 +4794,7 @@ index 2d1edeb..24fc9e9 100644
 +                            pos,
 +                            read_length,
 +                            f"primary device {dev} unavailable/unreadable, used mirror copy on device {used_dev}",
++                            VERDICT_UNVERIFIED_COPY,
 +                        )
 +                    )
 +
@@ -4714,7 +4844,7 @@ index 2d1edeb..24fc9e9 100644
 +            pos += step
 +            remaining -= step
 +        return _merge_ranges(predicted)
-diff --git a/tests/ddf/test_ddf_raid6_degraded.py b/tests/ddf/test_ddf_raid6_degraded.py
+diff --git b/tests/ddf/test_ddf_raid6_degraded.py b/tests/ddf/test_ddf_raid6_degraded.py
 new file mode 100644
 index 0000000..fb3d225
 --- /dev/null
@@ -4760,14 +4890,14 @@ index 0000000..fb3d225
 +
 +    survivors = [m for idx, m in enumerate(members) if idx not in missing]
 +    assert _read_volume(survivors) == expected
-diff --git a/tests/imsm/__init__.py b/tests/imsm/__init__.py
+diff --git b/tests/imsm/__init__.py b/tests/imsm/__init__.py
 new file mode 100644
 index 0000000..e69de29
-diff --git a/tests/imsm/data/ext4_csum_2m.runs b/tests/imsm/data/ext4_csum_2m.runs
+diff --git b/tests/imsm/data/ext4_csum_2m.runs b/tests/imsm/data/ext4_csum_2m.runs
 new file mode 100644
 index 0000000..439a126
 Binary files /dev/null and b/tests/imsm/data/ext4_csum_2m.runs differ
-diff --git a/tests/imsm/test_imsm.py b/tests/imsm/test_imsm.py
+diff --git b/tests/imsm/test_imsm.py b/tests/imsm/test_imsm.py
 new file mode 100644
 index 0000000..1a2812a
 --- /dev/null
@@ -5102,7 +5232,7 @@ index 0000000..1a2812a
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/imsm/test_imsm_infer.py b/tests/imsm/test_imsm_infer.py
+diff --git b/tests/imsm/test_imsm_infer.py b/tests/imsm/test_imsm_infer.py
 new file mode 100644
 index 0000000..76996ba
 --- /dev/null
@@ -5394,7 +5524,7 @@ index 0000000..76996ba
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/lvm/test_lvm_leg_align_bad_sectors.py b/tests/lvm/test_lvm_leg_align_bad_sectors.py
+diff --git b/tests/lvm/test_lvm_leg_align_bad_sectors.py b/tests/lvm/test_lvm_leg_align_bad_sectors.py
 new file mode 100644
 index 0000000..77fbaa2
 --- /dev/null
@@ -5490,7 +5620,7 @@ index 0000000..77fbaa2
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/lvm/test_lvm_raid.py b/tests/lvm/test_lvm_raid.py
+diff --git b/tests/lvm/test_lvm_raid.py b/tests/lvm/test_lvm_raid.py
 new file mode 100644
 index 0000000..199c1b5
 --- /dev/null
@@ -5637,7 +5767,7 @@ index 0000000..199c1b5
 +        for fh in fhs:
 +            fh.close()
 diff --git a/tests/md/test_md.py b/tests/md/test_md.py
-index 6e8a259..b65129c 100644
+index 6e8a259..4f2ad74 100644
 --- a/tests/md/test_md.py
 +++ b/tests/md/test_md.py
 @@ -6,7 +6,8 @@ from typing import BinaryIO
@@ -5768,12 +5898,12 @@ index 6e8a259..b65129c 100644
 +    assert fh.failure_ranges(0, vd.size) == []
 +    if 0 in vd.disk_map:
 +        assert res.recovered == []
-+        assert res.verdict == "normal"
++        assert res.outcome == "normal"
 +    else:
 +        # role 0 (the primary copy) is absent: every byte is mirror-copy service, reported as RAID10 does
 +        assert sum(r.length for r in res.recovered) == vd.size
 +        assert all("mirror copy on role 1" in r.detail for r in res.recovered)
-+        assert res.verdict == "recovered"
++        assert res.outcome == "recovered"
 +
 +
 +def test_md_raid1_read_partial_bad_sectors(md_raid1: list[BinaryIO]) -> None:
@@ -5812,7 +5942,7 @@ index 6e8a259..b65129c 100644
 +    with pytest.raises(OSError):
 +        fh.seek(0x10000)
 +        fh.read(0x1000)
-diff --git a/tests/md/test_md_member_longer.py b/tests/md/test_md_member_longer.py
+diff --git b/tests/md/test_md_member_longer.py b/tests/md/test_md_member_longer.py
 new file mode 100644
 index 0000000..ffbbccd
 --- /dev/null
@@ -5844,7 +5974,7 @@ index 0000000..ffbbccd
 +    expected = _read_volume(members)
 +    longer = [members[0], members[1], members[2] + bytes(1024 * 1024)]
 +    assert _read_volume(longer) == expected
-diff --git a/tests/md/test_md_raid456_size.py b/tests/md/test_md_raid456_size.py
+diff --git b/tests/md/test_md_raid456_size.py b/tests/md/test_md_raid456_size.py
 new file mode 100644
 index 0000000..b809691
 --- /dev/null
@@ -5935,12 +6065,12 @@ index 0000000..b809691
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/md/test_md_stale_member.py b/tests/md/test_md_stale_member.py
+diff --git b/tests/md/test_md_stale_member.py b/tests/md/test_md_stale_member.py
 new file mode 100644
-index 0000000..54d9b0f
+index 0000000..b34d7ab
 --- /dev/null
 +++ b/tests/md/test_md_stale_member.py
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,218 @@
 +"""A member older than its set (lower superblock ``events``) is never served as current data.
 +
 +The fixtures are real mdadm members. A "stale" member is made from one of them by lowering the
@@ -6116,7 +6246,9 @@ index 0000000..54d9b0f
 +    for m in vd.excluded_members:
 +        assert m.reason.startswith("stale_member_served(events " if m.served else "stale_member(events ")
 +    assert res.failures == []
-+    assert res.verdict == "stale_served"
++    assert res.outcome == "stale_served"
++    with pytest.warns(DeprecationWarning, match="use .outcome"):  # the deprecated alias follows the override
++        assert res.verdict == "stale_served"
 +    assert res.stale
 +    assert all("stale_member_served(events " in r.reason for r in res.stale)
 +    assert MARK in res.data  # the stale bytes really are served ...
@@ -6157,7 +6289,7 @@ index 0000000..54d9b0f
 +
 +    assert vd.excluded_members == []
 +    assert list(vd.disk_map) == [0]
-diff --git a/tests/md/test_nested.py b/tests/md/test_nested.py
+diff --git b/tests/md/test_nested.py b/tests/md/test_nested.py
 new file mode 100644
 index 0000000..ed8c60f
 --- /dev/null
@@ -6281,10 +6413,10 @@ index 0000000..ed8c60f
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/raid/__init__.py b/tests/raid/__init__.py
+diff --git b/tests/raid/__init__.py b/tests/raid/__init__.py
 new file mode 100644
 index 0000000..e69de29
-diff --git a/tests/raid/test_heterogeneous_bad_sectors.py b/tests/raid/test_heterogeneous_bad_sectors.py
+diff --git b/tests/raid/test_heterogeneous_bad_sectors.py b/tests/raid/test_heterogeneous_bad_sectors.py
 new file mode 100644
 index 0000000..0eb90b7
 --- /dev/null
@@ -6477,9 +6609,9 @@ index 0000000..0eb90b7
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/raid/test_heterogeneous_damage.py b/tests/raid/test_heterogeneous_damage.py
+diff --git b/tests/raid/test_heterogeneous_damage.py b/tests/raid/test_heterogeneous_damage.py
 new file mode 100644
-index 0000000..e148566
+index 0000000..98540d9
 --- /dev/null
 +++ b/tests/raid/test_heterogeneous_damage.py
 @@ -0,0 +1,408 @@
@@ -6664,7 +6796,7 @@ index 0000000..e148566
 +            in_window = beyond[0] <= f.offset <= beyond[1] - f.length
 +            assert in_window, f"failure {f} leaked outside the intended beyond-tolerance window {beyond}"
 +        assert sum(f.length for f in result.failures) == beyond[1] - beyond[0]
-+        assert result.verdict == "partial"
++        assert result.outcome == "partial"
 +
 +        # (b') The in-tolerance region has at least some reconstructed bytes localized in
 +        # `.recovered` (disk 1 is only a *data* role for some rows in RAID5's rotation, so not
@@ -6704,7 +6836,7 @@ index 0000000..e148566
 +
 +        assert not result.failures
 +        assert not result.recovered
-+        assert result.verdict == "normal"
++        assert result.outcome == "normal"
 +        assert hashlib.sha256(result.data).digest() == hashlib.sha256(
 +            ground_truth[read_start - BIGFILE_ARRAY_OFFSET : read_end - BIGFILE_ARRAY_OFFSET]
 +        ).digest()
@@ -6736,7 +6868,7 @@ index 0000000..e148566
 +
 +        assert not result.failures
 +        assert result.recovered
-+        assert result.verdict == "recovered"
++        assert result.outcome == "recovered"
 +        for r in result.recovered:
 +            assert read_start <= r.offset <= read_end - r.length
 +        assert hashlib.sha256(result.data).digest() == hashlib.sha256(
@@ -6878,7 +7010,7 @@ index 0000000..e148566
 +
 +        # (e) Overall verdict reflects the presence of any failure at all (from the beyond-tolerance
 +        # region only, now that T2 fully recovers).
-+        assert result.verdict == "partial"
++        assert result.outcome == "partial"
 +
 +        # (f) T1/T1'/T2 are all 1-or-2-missing-but-in-tolerance throughout (disk 3 permanently
 +        # absent, disk 2 additionally row-scoped-flaky in T2) -- disk 3 is only a *data* role for
@@ -6891,7 +7023,7 @@ index 0000000..e148566
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/raid/test_mark_unrecoverable.py b/tests/raid/test_mark_unrecoverable.py
+diff --git b/tests/raid/test_mark_unrecoverable.py b/tests/raid/test_mark_unrecoverable.py
 new file mode 100644
 index 0000000..2a52ae7
 --- /dev/null
@@ -6951,7 +7083,7 @@ index 0000000..2a52ae7
 +    assert marked[8:24] == data[8:24]
 +    assert marked[24:32] == b"BADSECT!"
 +    assert marked[32:] == data[32:]
-diff --git a/tests/raid/test_metadata_scan.py b/tests/raid/test_metadata_scan.py
+diff --git b/tests/raid/test_metadata_scan.py b/tests/raid/test_metadata_scan.py
 new file mode 100644
 index 0000000..6f1b575
 --- /dev/null
@@ -7196,7 +7328,7 @@ index 0000000..6f1b575
 +def test_lvm_text_naming_another_pv_is_not_a_candidate() -> None:
 +    a = _lvm_mirror()
 +    assert scan_metadata_area(Unreadable(a[0], [MDA_HEADER]), 4096, 1044480, "X" * 32) is None
-diff --git a/tests/raid/test_mix_member_set.py b/tests/raid/test_mix_member_set.py
+diff --git b/tests/raid/test_mix_member_set.py b/tests/raid/test_mix_member_set.py
 new file mode 100644
 index 0000000..d278d5d
 --- /dev/null
@@ -7702,7 +7834,7 @@ index 0000000..d278d5d
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/raid/test_partial_past_limit.py b/tests/raid/test_partial_past_limit.py
+diff --git b/tests/raid/test_partial_past_limit.py b/tests/raid/test_partial_past_limit.py
 new file mode 100644
 index 0000000..6898aa9
 --- /dev/null
@@ -8106,7 +8238,7 @@ index 0000000..6898aa9
 +        assert sum(f.length for f in res.failures) == 2 * n // 3
 +    finally:
 +        fh.close()
-diff --git a/tests/raid/test_partial_unsolvable_fastpath.py b/tests/raid/test_partial_unsolvable_fastpath.py
+diff --git b/tests/raid/test_partial_unsolvable_fastpath.py b/tests/raid/test_partial_unsolvable_fastpath.py
 new file mode 100644
 index 0000000..dbe3b29
 --- /dev/null
@@ -8384,9 +8516,9 @@ index 0000000..dbe3b29
 +    finally:
 +        for fh in fhs:
 +            fh.close()
-diff --git a/tests/raid/test_raid10.py b/tests/raid/test_raid10.py
+diff --git b/tests/raid/test_raid10.py b/tests/raid/test_raid10.py
 new file mode 100644
-index 0000000..cfd2f4a
+index 0000000..2b917c3
 --- /dev/null
 +++ b/tests/raid/test_raid10.py
 @@ -0,0 +1,171 @@
@@ -8505,7 +8637,7 @@ index 0000000..cfd2f4a
 +
 +        assert not result.failures
 +        assert result.recovered
-+        assert result.verdict == "recovered"
++        assert result.outcome == "recovered"
 +        for r in result.recovered:
 +            assert 0 <= r.offset <= vd.size - r.length
 +    finally:
@@ -8526,7 +8658,7 @@ index 0000000..cfd2f4a
 +    try:
 +        assert sorted(vd.disk_map.keys()) == [0, 1, 2, 3]
 +        result = vd.open().read_partial(0, vd.size)
-+        assert result.verdict == "normal"
++        assert result.outcome == "normal"
 +        assert not result.failures
 +        assert not result.recovered
 +    finally:
@@ -8554,14 +8686,278 @@ index 0000000..cfd2f4a
 +        pf_stream = vd_pf.open()
 +        result = pf_stream.read_partial(0, vd_pf.size)
 +
-+        assert result.verdict == "normal"
++        assert result.outcome == "normal"
 +        assert not result.failures
 +        assert not result.recovered
 +        assert result.data == clean_data
 +    finally:
 +        for fh in fhs_clean + fhs_pf:
 +            fh.close()
-diff --git a/tests/raid/test_sector_retry.py b/tests/raid/test_sector_retry.py
+diff --git b/tests/raid/test_rebuild_verdict.py b/tests/raid/test_rebuild_verdict.py
+new file mode 100644
+index 0000000..7403261
+--- /dev/null
++++ b/tests/raid/test_rebuild_verdict.py
+@@ -0,0 +1,258 @@
++"""Every parity-rebuilt or copy-served range carries a check verdict from a closed vocabulary.
++
++``RecoveredRange.verdict`` says how far the served bytes could be checked: ``"block checksum
++verified"``, ``"parity cross-check agrees"``, ``"unverifiable rebuild"`` or ``"unverified copy"``. It
++is never empty, and ranges with different verdicts are never merged. Synthetic in-memory arrays and
++the small md fixtures of this repository, so the tests need no external corpus.
++"""
++
++from __future__ import annotations
++
++from io import BytesIO
++from typing import BinaryIO
++
++import pytest
++
++from dissect.volume.md.md import MD
++from dissect.volume.raid.stream import (
++    VERDICT_CHECKSUM_VERIFIED,
++    VERDICT_CROSS_CHECK_AGREES,
++    VERDICT_UNVERIFIABLE_REBUILD,
++    VERDICT_UNVERIFIED_COPY,
++    VERDICTS,
++    PartialRead,
++    RecoveredRange,
++    UnrecoverableRange,
++    _append_coalesced,
++)
++
++from .test_stream import STRIPE_SIZE, _make_raid5, _make_raid6
++
++
++def test_vocabulary_is_exactly_the_four_strings() -> None:
++    assert VERDICTS == {
++        "block checksum verified",
++        "parity cross-check agrees",
++        "unverifiable rebuild",
++        "unverified copy",
++    }
++    assert VERDICT_CHECKSUM_VERIFIED == "block checksum verified"
++    assert VERDICT_CROSS_CHECK_AGREES == "parity cross-check agrees"
++    assert VERDICT_UNVERIFIABLE_REBUILD == "unverifiable rebuild"
++    assert VERDICT_UNVERIFIED_COPY == "unverified copy"
++
++
++@pytest.mark.parametrize("bad", ["", None, "verified", "UNVERIFIABLE REBUILD", "unverified: single parity"])
++def test_recovered_range_refuses_an_empty_or_unknown_verdict(bad) -> None:
++    with pytest.raises(ValueError, match="verdict"):
++        RecoveredRange(0, 16, "detail", bad)
++
++
++def test_recovered_range_has_no_three_field_form() -> None:
++    with pytest.raises(TypeError):
++        RecoveredRange(0, 16, "detail")  # type: ignore[call-arg]
++    r = RecoveredRange(0, 16, "detail", VERDICT_UNVERIFIED_COPY)
++    assert r == (0, 16, "detail", "unverified copy")
++    assert r.verdict == "unverified copy"
++
++
++def test_adjacent_ranges_with_different_verdicts_are_not_merged() -> None:
++    ranges: list[RecoveredRange] = []
++    _append_coalesced(ranges, RecoveredRange(0, 16, "d", VERDICT_UNVERIFIED_COPY))
++    _append_coalesced(ranges, RecoveredRange(16, 16, "d", VERDICT_UNVERIFIABLE_REBUILD))
++    assert [(r.offset, r.length, r.verdict) for r in ranges] == [
++        (0, 16, VERDICT_UNVERIFIED_COPY),
++        (16, 16, VERDICT_UNVERIFIABLE_REBUILD),
++    ]
++    _append_coalesced(ranges, RecoveredRange(32, 16, "d", VERDICT_UNVERIFIABLE_REBUILD))
++    assert [(r.offset, r.length, r.verdict) for r in ranges] == [
++        (0, 16, VERDICT_UNVERIFIED_COPY),
++        (16, 32, VERDICT_UNVERIFIABLE_REBUILD),
++    ]
++
++
++def _verdicts(res) -> set[str]:
++    return {r.verdict for r in res.recovered}
++
++
++# ----------------------------------------------------------------------------- synthetic arrays
++
++
++@pytest.mark.parametrize("missing", [0, 1, 2])
++def test_raid5_one_data_member_missing_is_unverifiable(missing: int) -> None:
++    stream, blocks = _make_raid5(missing={missing})
++    res = stream.read_partial(0, STRIPE_SIZE * 3)
++    assert res.data == b"".join(blocks[:3])
++    assert not res.failures
++    assert res.recovered
++    assert _verdicts(res) == {VERDICT_UNVERIFIABLE_REBUILD}
++    assert all("single parity" in r.detail for r in res.recovered)  # the free text is unchanged
++
++
++def test_raid5_nothing_rebuilt_has_no_recovered_ranges() -> None:
++    stream, _blocks = _make_raid5(missing={3})  # only the parity member is gone: no data is rebuilt
++    res = stream.read_partial(0, STRIPE_SIZE * 3)
++    assert res.recovered == []
++
++
++@pytest.mark.parametrize("missing", [0, 1, 2])
++def test_raid6_one_data_member_missing_cross_checks(missing: int) -> None:
++    stream, blocks = _make_raid6(missing={missing})
++    res = stream.read_partial(0, STRIPE_SIZE * 3)
++    assert res.data == b"".join(blocks[:3])
++    assert res.recovered
++    assert _verdicts(res) == {VERDICT_CROSS_CHECK_AGREES}
++    assert all("P and Q rebuilds agree" in r.detail for r in res.recovered)
++
++
++@pytest.mark.parametrize("missing", [{0, 1}, {0, 2}, {1, 2}, {0, 3}, {1, 4}], ids=str)
++def test_raid6_second_member_unavailable_is_unverifiable(missing: set[int]) -> None:
++    stream, blocks = _make_raid6(missing=missing)
++    res = stream.read_partial(0, STRIPE_SIZE * 3)
++    assert res.data == b"".join(blocks[:3])
++    assert res.recovered
++    assert _verdicts(res) == {VERDICT_UNVERIFIABLE_REBUILD}
++    assert all("second member is unavailable" in r.detail for r in res.recovered)
++
++
++def test_raid6_one_member_missing_and_a_bad_sector_on_another_is_unverifiable() -> None:
++    """P and Q rebuilds exist only where every other member reads: a bad sector on P at the rebuilt
++    span leaves one parity, so the span is no longer cross-checked."""
++
++    class _Flaky:
++        def __init__(self, fh: BinaryIO, bad: tuple[int, int]):
++            self.fh, self.bad = fh, bad
++
++        def seek(self, *args) -> int:
++            return self.fh.seek(*args)
++
++        def tell(self) -> int:
++            return self.fh.tell()
++
++        def read(self, n: int = -1) -> bytes:
++            pos = self.fh.tell()
++            if pos < self.bad[1] and pos + n > self.bad[0]:
++                raise OSError("bad sector")
++            return self.fh.read(n)
++
++    stream, blocks = _make_raid6(missing={0})
++    stream.disk_map[3][1].fh = _Flaky(stream.disk_map[3][1].fh, (0, STRIPE_SIZE))  # P
++    res = stream.read_partial(0, STRIPE_SIZE * 3)
++    assert res.data == b"".join(blocks[:3])
++    assert _verdicts(res) == {VERDICT_UNVERIFIABLE_REBUILD}
++
++
++# ----------------------------------------------------------------------------- md fixtures
++
++
++def _md_read_partial(fhs: list[BinaryIO], members: tuple[int, ...]):
++    md = MD([fhs[i] for i in members])
++    vd = md.configurations[0].virtual_disks[0]
++    return vd, vd.open().read_partial(0, vd.size)
++
++
++@pytest.mark.parametrize("dropped", [0, 1, 2])
++def test_md_raid5_one_member_missing_every_range_is_unverifiable(md_raid5: list[BinaryIO], dropped: int) -> None:
++    members = tuple(i for i in range(3) if i != dropped)
++    vd, res = _md_read_partial(md_raid5, members)
++    assert not res.failures
++    assert res.recovered
++    assert {r.verdict for r in res.recovered} == {VERDICT_UNVERIFIABLE_REBUILD}
++    assert all(r.verdict in VERDICTS for r in res.recovered)
++
++
++@pytest.mark.parametrize("dropped", [0, 1, 2, 3])
++def test_md_raid6_one_member_missing_every_range_cross_checks(md_raid6: list[BinaryIO], dropped: int) -> None:
++    members = tuple(i for i in range(4) if i != dropped)
++    vd, res = _md_read_partial(md_raid6, members)
++    assert not res.failures
++    assert res.recovered
++    assert {r.verdict for r in res.recovered} == {VERDICT_CROSS_CHECK_AGREES}
++
++
++@pytest.mark.parametrize("dropped", [(0, 1), (0, 2), (1, 3), (2, 3)])
++def test_md_raid6_two_members_missing_every_range_is_unverifiable(md_raid6: list[BinaryIO], dropped) -> None:
++    members = tuple(i for i in range(4) if i not in dropped)
++    vd, res = _md_read_partial(md_raid6, members)
++    assert not res.failures
++    assert res.recovered
++    assert {r.verdict for r in res.recovered} == {VERDICT_UNVERIFIABLE_REBUILD}
++
++
++@pytest.mark.parametrize("members", [(0,), (1,)], ids=["first", "second"])
++def test_md_raid1_member_missing_is_an_unverified_copy(md_raid1: list[BinaryIO], members: tuple[int, ...]) -> None:
++    vd, res = _md_read_partial(md_raid1, members)
++    assert not res.failures
++    if 0 in vd.disk_map:
++        assert res.recovered == []  # the primary copy served everything
++    else:
++        assert sum(r.length for r in res.recovered) == vd.size
++        assert {r.verdict for r in res.recovered} == {VERDICT_UNVERIFIED_COPY}
++
++
++@pytest.mark.parametrize("members", [(0,), (1,)], ids=["first", "second"])
++def test_md_raid10_member_missing_is_an_unverified_copy(md_raid10: list[BinaryIO], members: tuple[int, ...]) -> None:
++    vd, res = _md_read_partial(md_raid10, members)
++    assert not res.failures
++    if 0 in vd.disk_map:
++        assert res.recovered == []  # the primary copy served everything
++    else:
++        assert res.recovered
++        assert {r.verdict for r in res.recovered} == {VERDICT_UNVERIFIED_COPY}
++
++
++def test_md_partial_read_keeps_the_verdicts(md_raid5: list[BinaryIO]) -> None:
++    """The md layer hands the stream's recovered ranges through unchanged."""
++    vd, res = _md_read_partial(md_raid5, (0, 1))
++    assert res.recovered
++    assert all(isinstance(r, RecoveredRange) and r.verdict in VERDICTS for r in res.recovered)
++
++
++def test_mirror_sector_retry_keeps_one_verdict(md_raid10: list[BinaryIO]) -> None:
++    """Bad sectors on the primary of a mirrored pair: the sector-by-sector retry coalesces its copies
++    into runs of one verdict."""
++    class _Flaky:
++        def __init__(self, fh: BinaryIO, bad: list[tuple[int, int]]):
++            self.fh, self.bad = fh, bad
++
++        def seek(self, *args) -> int:
++            return self.fh.seek(*args)
++
++        def tell(self) -> int:
++            return self.fh.tell()
++
++        def read(self, n: int = -1) -> bytes:
++            pos = self.fh.tell()
++            end = pos + (n if n is not None and n >= 0 else 1 << 62)
++            if any(s < end and pos < e for s, e in self.bad):
++                raise OSError("bad sector")
++            return self.fh.read(n)
++
++    flaky = [_Flaky(fh, []) for fh in md_raid10]
++    md = MD(flaky)
++    vd = md.configurations[0].virtual_disks[0]
++    stream = vd.open()
++    start, disk = vd.disk_map[0]
++    base = disk.offset + start
++    disk.fh.bad = [(base + 0x200, base + 0x400)]
++    res = stream.read_partial(0, vd.size)
++    assert res.recovered
++    assert {r.verdict for r in res.recovered} == {VERDICT_UNVERIFIED_COPY}
++    assert BytesIO  # keep the import used by type checkers
++
++
++def test_read_level_outcome_and_deprecated_verdict_alias() -> None:
++    """``PartialRead.outcome`` is the read-level normal/recovered/partial value; ``.verdict`` on the whole
++    result is only a deprecated alias of it (and is not the per-range ``RecoveredRange.verdict``)."""
++    rec = RecoveredRange(0, 4, "d", VERDICT_UNVERIFIABLE_REBUILD)
++    fail = UnrecoverableRange(4, 4, "r")
++    cases = [
++        (PartialRead(b"x", [], []), "normal"),
++        (PartialRead(b"x", [], [rec]), "recovered"),
++        (PartialRead(b"x", [fail], [rec]), "partial"),
++    ]
++    for res, expected in cases:
++        assert res.outcome == expected
++        with pytest.warns(DeprecationWarning, match="use .outcome"):
++            assert res.verdict == expected
++    assert rec.verdict == VERDICT_UNVERIFIABLE_REBUILD  # the per-range verdict is unchanged
+diff --git b/tests/raid/test_sector_retry.py b/tests/raid/test_sector_retry.py
 new file mode 100644
 index 0000000..e5a1399
 --- /dev/null
@@ -8733,7 +9129,7 @@ index 0000000..e5a1399
 +    finally:
 +        for fh in fhs:
 +            fh.fh.close()
-diff --git a/tests/raid/test_stream.py b/tests/raid/test_stream.py
+diff --git b/tests/raid/test_stream.py b/tests/raid/test_stream.py
 new file mode 100644
 index 0000000..7db4dd9
 --- /dev/null
@@ -9174,7 +9570,7 @@ index 0000000..7db4dd9
 +    stream.seek(0)
 +    got = stream.read(STRIPE_SIZE * 3)
 +    assert got != b"".join(all_blocks)  # wrong, silently -- no RAIDError, no other signal
-diff --git a/tests/raid/test_unreadable_member_metadata.py b/tests/raid/test_unreadable_member_metadata.py
+diff --git b/tests/raid/test_unreadable_member_metadata.py b/tests/raid/test_unreadable_member_metadata.py
 new file mode 100644
 index 0000000..94e7503
 --- /dev/null
@@ -9397,7 +9793,7 @@ index 0000000..94e7503
 +        LVM2([Unreadable(a[0], [bad]), io.BytesIO(a[1])])
 +    with pytest.raises(OSError):
 +        LVM2([Unreadable(r, [bad]) for r in a], tolerate_unlabeled=True)
-diff --git a/tests/raid/test_write_hole_stale_parity.py b/tests/raid/test_write_hole_stale_parity.py
+diff --git b/tests/raid/test_write_hole_stale_parity.py b/tests/raid/test_write_hole_stale_parity.py
 new file mode 100644
 index 0000000..b268111
 --- /dev/null
