@@ -18,12 +18,12 @@ Expected:
 | Package | Passed | Skipped |
 |---|---|---|
 | dissect.volume | 377 | 53 |
-| dissect.btrfs | 118 | 24 |
+| dissect.btrfs | 140 | 24 |
 | dissect.extfs | 28 | 0 |
-| dissect.zfs | 282 | 70 |
+| dissect.zfs | 299 | 70 |
 | dissect.snapraid | 61 | 15 |
 
-The skipped tests need the multi-GiB evaluation corpus, which is not included. If you have it, set `RAID_CORPUS=<corpus root>` and they run as well: volume 430 passed, btrfs 142, extfs 28, zfs 344 (8 skipped: 3 need libzpool, 2 compare against a commit from the removed history, 3 are parameter cases where a RAID-Z geometry cannot exist), snapraid 76.
+The skipped tests need the multi-GiB evaluation corpus, which is not included. If you have it, set `RAID_CORPUS=<corpus root>` and they run as well: volume 430 passed, btrfs 164, extfs 28, zfs 361 (8 skipped: 3 need libzpool, 2 compare against a commit from the removed history, 3 are parameter cases where a RAID-Z geometry cannot exist), snapraid 76.
 
 ## What is in here
 

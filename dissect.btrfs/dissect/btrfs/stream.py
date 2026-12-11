@@ -73,25 +73,26 @@ class _RecoveredRangeBase(NamedTuple):
 
 
 class RecoveredRange(_RecoveredRangeBase):
-    """A byte range within a :meth:`ChunkStream.read_partial` request that came back correct but
-    required RAID5/6 parity reconstruction, either because the targeted physical stripe was
-    formally missing (``stripe.fh is None``), or because a present stripe's own read failed and
-    reconstruction was used as a fallback.
+    """A byte range within a :meth:`ChunkStream.read_partial` request that was not served from its
+    first copy: either rebuilt from RAID5/6 parity (the targeted physical stripe formally missing,
+    ``stripe.fh is None``, or a present stripe's own read failed and reconstruction was used as a
+    fallback), or, on a RAID1/RAID1C3/RAID1C4/DUP/RAID10 chunk, served from a mirror copy other than
+    the first one the reader tries (stripe 0; on RAID10 the first stripe of the mirror group),
+    because that copy's device is missing or its read failed there.
 
     ``offset``/``length`` are absolute stream offsets, same convention as :class:`UnrecoverableRange`.
-    Deliberately scoped to RAID5/6 only (mirroring ``read_partial``'s own OSError-fallback scoping):
-    a DUP/mirror chunk falling back to its other copy is a normal, cheap mirror read, not parity
-    reconstruction, so it is never recorded here. A range NOT recorded here (and not in
-    ``.failures``) was a plain direct read off a present stripe -- the common "normal" case is
-    deliberately not enumerated, to avoid this list growing as large as the read itself for the
-    fully-healthy path.
+    A range NOT recorded here (and not in ``.failures``) was a plain direct read off a present
+    stripe (on a mirror chunk: off the first copy) -- the common "normal" case is deliberately not
+    enumerated, to avoid this list growing as large as the read itself for the fully-healthy path.
 
     ``verdict`` says how far the served bytes could be checked and is never empty: one of
     :data:`VERDICTS`. A rebuild whose sector matches the csum tree is ``"block checksum verified"``;
     one with no data checksum to check it (nodatasum, metadata, csum type not implemented, csum tree
     unreadable, part of the sector unrecoverable) or with the check switched off
-    (``verify_csum=False``) is ``"unverifiable rebuild"``. ``detail`` is the free-text provenance.
-    Constructing a range with any other verdict raises ``ValueError``.
+    (``verify_csum=False``) is ``"unverifiable rebuild"``. Bytes served from another mirror copy are
+    ``"unverified copy"``: the reader serves the first copy that reads and does not check it against
+    the csum tree. ``detail`` is the free-text provenance. Constructing a range with any other
+    verdict raises ``ValueError``.
     """
 
     __slots__ = ()
@@ -108,8 +109,8 @@ class PartialRead(NamedTuple):
     ``data`` is always exactly the requested ``length`` bytes: real, byte-exact content wherever
     recoverable, zero-fill placeholder wherever not. ``failures`` lists every unrecoverable
     sub-range, so a caller can tell which parts of ``data`` are real and which are placeholder.
-    ``recovered`` lists every sub-range that required RAID5/6 parity reconstruction to come back
-    correct.
+    ``recovered`` lists every sub-range that required RAID5/6 parity reconstruction, or that was
+    served from a mirror copy other than the first one (see :class:`RecoveredRange`).
     """
 
     data: bytes
@@ -373,6 +374,10 @@ class ChunkStream(AlignedStream):
 
             chunk_idx += 1
 
+        # Mirror-copy ranges are tags only: they never go through the parity-rebuild csum check,
+        # which zero-fills a mismatching rebuild (the bytes and gaps of a copy read stay as served).
+        copies = [r for r in recovered if r.verdict == VERDICT_UNVERIFIED_COPY]
+        recovered = [r for r in recovered if r.verdict != VERDICT_UNVERIFIED_COPY]
         if verify_csum and recovered:
             recovered = self._verify_rebuilt(offset, length, buf, failures, recovered)
             failures.sort(key=lambda f: f.offset)
@@ -380,6 +385,8 @@ class ChunkStream(AlignedStream):
             for f in failures:
                 _add_failure(merged, f.offset, f.length, f.reason)
             failures = merged
+        if copies:
+            recovered = sorted(recovered + copies, key=lambda r: r.offset)
 
         return PartialRead(bytes(buf), failures, recovered)
 
@@ -526,9 +533,14 @@ def _read_span_partial(
     # Every profile may split; the direct-read-first branch below is RAID5/6 only (write hole).
     can_split = level < len(PARTIAL_SUBBLOCK_SIZES) and length > PARTIAL_SUBBLOCK_SIZES[level]
     phys = stripe_idx % chunk.num_stripes
+    copy_detail = None
 
     try:
-        if raid56 and chunk.stripes[phys].fh is not None:
+        if chunk.type & (BTRFS_BLOCK_GROUP.RAID10 | BTRFS_BLOCK_GROUP_RAID1_MASK | BTRFS_BLOCK_GROUP.DUP):
+            # the same reads _read_unit makes through _read_stripe, plus which copy served them
+            data, copy_detail = _read_copy_unit(chunk, stripe_num, phys, stripe_offset, length)
+            detail = None
+        elif raid56 and chunk.stripes[phys].fh is not None:
             try:
                 data = _read_stripe(chunk, stripe_num, stripe_idx, stripe_offset, length)
                 if len(data) != length:  # truncated device image: the tail is unavailable
@@ -550,8 +562,13 @@ def _read_span_partial(
         # OSError on a non-RAID5/6 chunk escaped read_partial (the whole read failed) and a
         # RAID10 unit whose copies failed at DIFFERENT positions was listed as lost in full.
         if can_split:
+            first = len(recovered)
             _split_span(chunk, stripe_num, stripe_idx, stripe_offset, length, pos, base, buf, failures, recovered,
                         level)
+            if level == 0:
+                # the sub-block copy ranges of one stripe unit coalesce among themselves only, never
+                # into a neighbouring unit's entry (as dissect.volume's RAID10 sector retry)
+                recovered[first:] = _coalesce_copies(recovered[first:])
             return
         _add_failure(failures, pos, length, str(e))
         return
@@ -560,6 +577,46 @@ def _read_span_partial(
     if detail is not None:
         # parity rebuild; read_partial's csum check (_verify_rebuilt) upgrades this where a checksum matches
         recovered.append(RecoveredRange(pos, length, detail, VERDICT_UNVERIFIABLE_REBUILD))
+    elif copy_detail is not None:
+        # served from a mirror copy other than the first one; nothing checked that copy
+        recovered.append(RecoveredRange(pos, length, copy_detail, VERDICT_UNVERIFIED_COPY))
+
+
+def _coalesce_copies(ranges: list[RecoveredRange]) -> list[RecoveredRange]:
+    """Merge adjacent mirror-copy ranges (the first one's detail kept); other ranges stay as they are."""
+    out: list[RecoveredRange] = []
+    for r in ranges:
+        last = out[-1] if out else None
+        if (
+            last is not None
+            and r.verdict == VERDICT_UNVERIFIED_COPY
+            and last.verdict == VERDICT_UNVERIFIED_COPY
+            and last.offset + last.length == r.offset
+        ):
+            out[-1] = last._replace(length=last.length + r.length)
+        else:
+            out.append(r)
+    return out
+
+
+def _read_copy_unit(
+    chunk: Chunk, stripe_num: int, phys: int, stripe_offset: int, length: int
+) -> tuple[bytes, str | None]:
+    """Read one span of a RAID1/RAID1C3/RAID1C4/DUP/RAID10 chunk as :func:`_read_stripe` does;
+    ``(bytes, detail)`` with ``detail`` ``None`` when the first copy served it, else naming the copy used."""
+    if chunk.type & BTRFS_BLOCK_GROUP.RAID10:
+        preferred = phys
+        data, used = _read_mirrored_copy(chunk, stripe_num, phys, stripe_offset, length)
+    else:
+        preferred = 0
+        data, used = _read_any_copy_idx(chunk, stripe_num, stripe_offset, length)
+    if used == preferred:
+        return data, None
+    first, served = chunk.stripes[preferred], chunk.stripes[used]
+    return data, (
+        f"primary stripe {preferred} (devid {first.devid}) unavailable/unreadable, "
+        f"used mirror copy on stripe {used} (devid {served.devid})"
+    )
 
 
 def _split_span(
@@ -769,6 +826,11 @@ def _read_any_copy(chunk: Chunk, stripe_num: int, stripe_offset: int, length: in
     Raises ``Error`` when no copy could be read (every copy missing, raising ``OSError`` or reading
     short), so :meth:`ChunkStream.read_partial` lists exactly that span as a failure.
     """
+    return _read_any_copy_idx(chunk, stripe_num, stripe_offset, length)[0]
+
+
+def _read_any_copy_idx(chunk: Chunk, stripe_num: int, stripe_offset: int, length: int) -> tuple[bytes, int]:
+    """:func:`_read_any_copy`, also returning the index of the stripe that served the span."""
     reasons = []
     for idx, stripe in enumerate(chunk.stripes):
         if stripe.fh is None:
@@ -783,7 +845,7 @@ def _read_any_copy(chunk: Chunk, stripe_num: int, stripe_offset: int, length: in
         if len(data) != length:
             reasons.append(f"stripe {idx} (devid {stripe.devid}) short read {len(data)}/{length}")
             continue
-        return data
+        return data, idx
     if all(stripe.fh is None for stripe in chunk.stripes):
         profile = chunk.type & BTRFS_BLOCK_GROUP_PROFILE_MASK
         raise Error(
@@ -800,6 +862,13 @@ def _read_mirrored(chunk: Chunk, stripe_num: int, stripe_idx: int, stripe_offset
     read. Raises ``Error`` when no copy of the group could be read (every copy's device missing, or
     every present copy's read raising ``OSError``), so ``read_partial`` lists the range as a failure.
     """
+    return _read_mirrored_copy(chunk, stripe_num, stripe_idx, stripe_offset, length)[0]
+
+
+def _read_mirrored_copy(
+    chunk: Chunk, stripe_num: int, stripe_idx: int, stripe_offset: int, length: int
+) -> tuple[bytes, int]:
+    """:func:`_read_mirrored`, also returning the index of the stripe that served the span."""
     sub = chunk.sub_stripes
     base = stripe_idx - stripe_idx % sub
     reasons = []
@@ -811,7 +880,7 @@ def _read_mirrored(chunk: Chunk, stripe_num: int, stripe_idx: int, stripe_offset
             continue
         try:
             stripe.fh.seek(stripe.offset + stripe_offset + stripe_num * chunk.stripe_length)
-            return stripe.fh.read(length)
+            return stripe.fh.read(length), idx
         except OSError as e:
             reasons.append(f"stripe {idx} (devid {stripe.devid}) read failed: {e}")
     raise Error(f"No readable copy for chunk offset {chunk.offset:#x} row {stripe_num}: " + "; ".join(reasons))

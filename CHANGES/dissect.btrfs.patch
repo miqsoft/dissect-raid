@@ -771,7 +771,7 @@ index 0000000..d842e70
 +    ms.excluded_inputs = [[i, excluded[i]] for i in sorted(excluded)]
 +    return changed
 diff --git a/dissect/btrfs/stream.py b/dissect/btrfs/stream.py
-index e5a24e4..3b1feff 100644
+index e5a24e4..962c234 100644
 --- a/dissect/btrfs/stream.py
 +++ b/dissect/btrfs/stream.py
 @@ -2,8 +2,10 @@ from __future__ import annotations
@@ -785,7 +785,7 @@ index e5a24e4..3b1feff 100644
  from typing import TYPE_CHECKING, BinaryIO, NamedTuple
  from uuid import UUID
  
-@@ -34,6 +36,116 @@ if TYPE_CHECKING:
+@@ -34,6 +36,117 @@ if TYPE_CHECKING:
      from dissect.btrfs.btrfs import Btrfs
  
  
@@ -826,25 +826,26 @@ index e5a24e4..3b1feff 100644
 +
 +
 +class RecoveredRange(_RecoveredRangeBase):
-+    """A byte range within a :meth:`ChunkStream.read_partial` request that came back correct but
-+    required RAID5/6 parity reconstruction, either because the targeted physical stripe was
-+    formally missing (``stripe.fh is None``), or because a present stripe's own read failed and
-+    reconstruction was used as a fallback.
++    """A byte range within a :meth:`ChunkStream.read_partial` request that was not served from its
++    first copy: either rebuilt from RAID5/6 parity (the targeted physical stripe formally missing,
++    ``stripe.fh is None``, or a present stripe's own read failed and reconstruction was used as a
++    fallback), or, on a RAID1/RAID1C3/RAID1C4/DUP/RAID10 chunk, served from a mirror copy other than
++    the first one the reader tries (stripe 0; on RAID10 the first stripe of the mirror group),
++    because that copy's device is missing or its read failed there.
 +
 +    ``offset``/``length`` are absolute stream offsets, same convention as :class:`UnrecoverableRange`.
-+    Deliberately scoped to RAID5/6 only (mirroring ``read_partial``'s own OSError-fallback scoping):
-+    a DUP/mirror chunk falling back to its other copy is a normal, cheap mirror read, not parity
-+    reconstruction, so it is never recorded here. A range NOT recorded here (and not in
-+    ``.failures``) was a plain direct read off a present stripe -- the common "normal" case is
-+    deliberately not enumerated, to avoid this list growing as large as the read itself for the
-+    fully-healthy path.
++    A range NOT recorded here (and not in ``.failures``) was a plain direct read off a present
++    stripe (on a mirror chunk: off the first copy) -- the common "normal" case is deliberately not
++    enumerated, to avoid this list growing as large as the read itself for the fully-healthy path.
 +
 +    ``verdict`` says how far the served bytes could be checked and is never empty: one of
 +    :data:`VERDICTS`. A rebuild whose sector matches the csum tree is ``"block checksum verified"``;
 +    one with no data checksum to check it (nodatasum, metadata, csum type not implemented, csum tree
 +    unreadable, part of the sector unrecoverable) or with the check switched off
-+    (``verify_csum=False``) is ``"unverifiable rebuild"``. ``detail`` is the free-text provenance.
-+    Constructing a range with any other verdict raises ``ValueError``.
++    (``verify_csum=False``) is ``"unverifiable rebuild"``. Bytes served from another mirror copy are
++    ``"unverified copy"``: the reader serves the first copy that reads and does not check it against
++    the csum tree. ``detail`` is the free-text provenance. Constructing a range with any other
++    verdict raises ``ValueError``.
 +    """
 +
 +    __slots__ = ()
@@ -861,8 +862,8 @@ index e5a24e4..3b1feff 100644
 +    ``data`` is always exactly the requested ``length`` bytes: real, byte-exact content wherever
 +    recoverable, zero-fill placeholder wherever not. ``failures`` lists every unrecoverable
 +    sub-range, so a caller can tell which parts of ``data`` are real and which are placeholder.
-+    ``recovered`` lists every sub-range that required RAID5/6 parity reconstruction to come back
-+    correct.
++    ``recovered`` lists every sub-range that required RAID5/6 parity reconstruction, or that was
++    served from a mirror copy other than the first one (see :class:`RecoveredRange`).
 +    """
 +
 +    data: bytes
@@ -902,7 +903,7 @@ index e5a24e4..3b1feff 100644
  class Stripe(NamedTuple):
      fh: BinaryIO
      offset: int
-@@ -50,6 +162,11 @@ class Chunk(NamedTuple):
+@@ -50,6 +163,11 @@ class Chunk(NamedTuple):
      sub_stripes: int
      data_stripes: int
      stripes: list[Stripe]
@@ -914,7 +915,7 @@ index e5a24e4..3b1feff 100644
  
  
  class ChunkStream(AlignedStream):
-@@ -84,6 +201,11 @@ class ChunkStream(AlignedStream):
+@@ -84,6 +202,11 @@ class ChunkStream(AlignedStream):
  
          ncopies, nparity, tolerated_failures = BTRFS_RAID_ATTRIBUTES[chunk.type & BTRFS_BLOCK_GROUP_PROFILE_MASK]
          data_stripes = (chunk.num_stripes - nparity) // ncopies
@@ -926,7 +927,7 @@ index e5a24e4..3b1feff 100644
  
          stripes = []
          missing_devices = 0
-@@ -92,9 +214,14 @@ class ChunkStream(AlignedStream):
+@@ -92,9 +215,14 @@ class ChunkStream(AlignedStream):
              dev_uuid = UUID(bytes=stripe.dev_uuid)
  
              if fh is None:
@@ -944,7 +945,7 @@ index e5a24e4..3b1feff 100644
                      raise Error(f"Missing stripe disk for chunk offset {offset:#x}: {stripe.devid} ({dev_uuid})")
  
              stripe = Stripe(fh, stripe.offset, stripe.devid, dev_uuid)
-@@ -109,6 +236,9 @@ class ChunkStream(AlignedStream):
+@@ -109,6 +237,9 @@ class ChunkStream(AlignedStream):
              chunk.sub_stripes,
              data_stripes,
              stripes,
@@ -954,7 +955,7 @@ index e5a24e4..3b1feff 100644
          )
  
          idx = bisect_right(self._chunk_offsets, offset)
-@@ -143,21 +273,7 @@ class ChunkStream(AlignedStream):
+@@ -143,21 +274,7 @@ class ChunkStream(AlignedStream):
                      stripe_num, stripe_idx, stripe_offset, stripe_remaining = _get_stripe_read_info(chunk, chunk_offset)
                      stripe_read = min(stripe_remaining, length)
  
@@ -977,7 +978,7 @@ index e5a24e4..3b1feff 100644
  
                      offset += stripe_read
                      length -= stripe_read
-@@ -168,6 +284,395 @@ class ChunkStream(AlignedStream):
+@@ -168,6 +285,451 @@ class ChunkStream(AlignedStream):
  
          return b"".join(r)
  
@@ -1070,6 +1071,10 @@ index e5a24e4..3b1feff 100644
 +
 +            chunk_idx += 1
 +
++        # Mirror-copy ranges are tags only: they never go through the parity-rebuild csum check,
++        # which zero-fills a mismatching rebuild (the bytes and gaps of a copy read stay as served).
++        copies = [r for r in recovered if r.verdict == VERDICT_UNVERIFIED_COPY]
++        recovered = [r for r in recovered if r.verdict != VERDICT_UNVERIFIED_COPY]
 +        if verify_csum and recovered:
 +            recovered = self._verify_rebuilt(offset, length, buf, failures, recovered)
 +            failures.sort(key=lambda f: f.offset)
@@ -1077,6 +1082,8 @@ index e5a24e4..3b1feff 100644
 +            for f in failures:
 +                _add_failure(merged, f.offset, f.length, f.reason)
 +            failures = merged
++        if copies:
++            recovered = sorted(recovered + copies, key=lambda r: r.offset)
 +
 +        return PartialRead(bytes(buf), failures, recovered)
 +
@@ -1223,9 +1230,14 @@ index e5a24e4..3b1feff 100644
 +    # Every profile may split; the direct-read-first branch below is RAID5/6 only (write hole).
 +    can_split = level < len(PARTIAL_SUBBLOCK_SIZES) and length > PARTIAL_SUBBLOCK_SIZES[level]
 +    phys = stripe_idx % chunk.num_stripes
++    copy_detail = None
 +
 +    try:
-+        if raid56 and chunk.stripes[phys].fh is not None:
++        if chunk.type & (BTRFS_BLOCK_GROUP.RAID10 | BTRFS_BLOCK_GROUP_RAID1_MASK | BTRFS_BLOCK_GROUP.DUP):
++            # the same reads _read_unit makes through _read_stripe, plus which copy served them
++            data, copy_detail = _read_copy_unit(chunk, stripe_num, phys, stripe_offset, length)
++            detail = None
++        elif raid56 and chunk.stripes[phys].fh is not None:
 +            try:
 +                data = _read_stripe(chunk, stripe_num, stripe_idx, stripe_offset, length)
 +                if len(data) != length:  # truncated device image: the tail is unavailable
@@ -1247,8 +1259,13 @@ index e5a24e4..3b1feff 100644
 +        # OSError on a non-RAID5/6 chunk escaped read_partial (the whole read failed) and a
 +        # RAID10 unit whose copies failed at DIFFERENT positions was listed as lost in full.
 +        if can_split:
++            first = len(recovered)
 +            _split_span(chunk, stripe_num, stripe_idx, stripe_offset, length, pos, base, buf, failures, recovered,
 +                        level)
++            if level == 0:
++                # the sub-block copy ranges of one stripe unit coalesce among themselves only, never
++                # into a neighbouring unit's entry (as dissect.volume's RAID10 sector retry)
++                recovered[first:] = _coalesce_copies(recovered[first:])
 +            return
 +        _add_failure(failures, pos, length, str(e))
 +        return
@@ -1257,6 +1274,46 @@ index e5a24e4..3b1feff 100644
 +    if detail is not None:
 +        # parity rebuild; read_partial's csum check (_verify_rebuilt) upgrades this where a checksum matches
 +        recovered.append(RecoveredRange(pos, length, detail, VERDICT_UNVERIFIABLE_REBUILD))
++    elif copy_detail is not None:
++        # served from a mirror copy other than the first one; nothing checked that copy
++        recovered.append(RecoveredRange(pos, length, copy_detail, VERDICT_UNVERIFIED_COPY))
++
++
++def _coalesce_copies(ranges: list[RecoveredRange]) -> list[RecoveredRange]:
++    """Merge adjacent mirror-copy ranges (the first one's detail kept); other ranges stay as they are."""
++    out: list[RecoveredRange] = []
++    for r in ranges:
++        last = out[-1] if out else None
++        if (
++            last is not None
++            and r.verdict == VERDICT_UNVERIFIED_COPY
++            and last.verdict == VERDICT_UNVERIFIED_COPY
++            and last.offset + last.length == r.offset
++        ):
++            out[-1] = last._replace(length=last.length + r.length)
++        else:
++            out.append(r)
++    return out
++
++
++def _read_copy_unit(
++    chunk: Chunk, stripe_num: int, phys: int, stripe_offset: int, length: int
++) -> tuple[bytes, str | None]:
++    """Read one span of a RAID1/RAID1C3/RAID1C4/DUP/RAID10 chunk as :func:`_read_stripe` does;
++    ``(bytes, detail)`` with ``detail`` ``None`` when the first copy served it, else naming the copy used."""
++    if chunk.type & BTRFS_BLOCK_GROUP.RAID10:
++        preferred = phys
++        data, used = _read_mirrored_copy(chunk, stripe_num, phys, stripe_offset, length)
++    else:
++        preferred = 0
++        data, used = _read_any_copy_idx(chunk, stripe_num, stripe_offset, length)
++    if used == preferred:
++        return data, None
++    first, served = chunk.stripes[preferred], chunk.stripes[used]
++    return data, (
++        f"primary stripe {preferred} (devid {first.devid}) unavailable/unreadable, "
++        f"used mirror copy on stripe {used} (devid {served.devid})"
++    )
 +
 +
 +def _split_span(
@@ -1373,7 +1430,7 @@ index e5a24e4..3b1feff 100644
  
  def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int]:
      # Reference: __btrfs_map_block
-@@ -183,8 +688,15 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
+@@ -183,8 +745,15 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
          # We don't care from which duplicate we read
          stripe_idx = 0
      elif chunk.type & BTRFS_BLOCK_GROUP.RAID10:
@@ -1389,7 +1446,7 @@ index e5a24e4..3b1feff 100644
      elif chunk.type & BTRFS_BLOCK_GROUP_RAID56_MASK:
          stripe_num, stripe_idx = divmod(stripe_num, chunk.data_stripes)
          stripe_idx = (stripe_num + stripe_idx) % chunk.num_stripes
-@@ -199,6 +711,317 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
+@@ -199,6 +768,329 @@ def _get_stripe_read_info(chunk: Chunk, offset: int) -> tuple[int, int, int, int
      return stripe_num, stripe_idx, stripe_offset, stripe_remaining
  
  
@@ -1451,6 +1508,11 @@ index e5a24e4..3b1feff 100644
 +    Raises ``Error`` when no copy could be read (every copy missing, raising ``OSError`` or reading
 +    short), so :meth:`ChunkStream.read_partial` lists exactly that span as a failure.
 +    """
++    return _read_any_copy_idx(chunk, stripe_num, stripe_offset, length)[0]
++
++
++def _read_any_copy_idx(chunk: Chunk, stripe_num: int, stripe_offset: int, length: int) -> tuple[bytes, int]:
++    """:func:`_read_any_copy`, also returning the index of the stripe that served the span."""
 +    reasons = []
 +    for idx, stripe in enumerate(chunk.stripes):
 +        if stripe.fh is None:
@@ -1465,7 +1527,7 @@ index e5a24e4..3b1feff 100644
 +        if len(data) != length:
 +            reasons.append(f"stripe {idx} (devid {stripe.devid}) short read {len(data)}/{length}")
 +            continue
-+        return data
++        return data, idx
 +    if all(stripe.fh is None for stripe in chunk.stripes):
 +        profile = chunk.type & BTRFS_BLOCK_GROUP_PROFILE_MASK
 +        raise Error(
@@ -1482,6 +1544,13 @@ index e5a24e4..3b1feff 100644
 +    read. Raises ``Error`` when no copy of the group could be read (every copy's device missing, or
 +    every present copy's read raising ``OSError``), so ``read_partial`` lists the range as a failure.
 +    """
++    return _read_mirrored_copy(chunk, stripe_num, stripe_idx, stripe_offset, length)[0]
++
++
++def _read_mirrored_copy(
++    chunk: Chunk, stripe_num: int, stripe_idx: int, stripe_offset: int, length: int
++) -> tuple[bytes, int]:
++    """:func:`_read_mirrored`, also returning the index of the stripe that served the span."""
 +    sub = chunk.sub_stripes
 +    base = stripe_idx - stripe_idx % sub
 +    reasons = []
@@ -1493,7 +1562,7 @@ index e5a24e4..3b1feff 100644
 +            continue
 +        try:
 +            stripe.fh.seek(stripe.offset + stripe_offset + stripe_num * chunk.stripe_length)
-+            return stripe.fh.read(length)
++            return stripe.fh.read(length), idx
 +        except OSError as e:
 +            reasons.append(f"stripe {idx} (devid {stripe.devid}) read failed: {e}")
 +    raise Error(f"No readable copy for chunk offset {chunk.offset:#x} row {stripe_num}: " + "; ".join(reasons))
@@ -1721,6 +1790,151 @@ index 69330bc..178bb9c 100644
  
      else:
          fs = Btrfs(fhs)
+diff --git b/tests/test_mirror_copy_tags.py b/tests/test_mirror_copy_tags.py
+new file mode 100644
+index 0000000..a231f34
+--- /dev/null
++++ b/tests/test_mirror_copy_tags.py
+@@ -0,0 +1,139 @@
++"""Bytes served from a mirror copy other than the first one are tagged in ``read_partial``.
++
++On RAID1/RAID1C3/RAID1C4/DUP the reader tries stripe 0 first, on RAID10 the first stripe of the
++mirror group. Whenever another copy serves a span (the first copy's device is missing, or its read
++fails there), ``read_partial`` lists exactly those bytes as a :class:`RecoveredRange` with verdict
++``"unverified copy"``: the reader serves the first copy that reads and checks no csum on it. Bytes
++from the first copy get no range. The tags change neither the bytes nor the gaps. Hand-built
++in-memory chunks from the sector-damage tests.
++"""
++
++from __future__ import annotations
++
++from uuid import UUID
++
++import pytest
++
++from dissect.btrfs.c_btrfs import BTRFS_BLOCK_GROUP
++from dissect.btrfs.stream import VERDICT_UNVERIFIED_COPY, Chunk, Stripe
++
++from .test_sector_damage_mirrors import (
++    MIRRORS,
++    ROWS,
++    SL,
++    _Flaky,
++    _mirror_chunk,
++    _payload,
++    _raid10_chunk,
++    _stream,
++)
++
++
++def _tags(res) -> list[tuple[int, int]]:
++    assert {r.verdict for r in res.recovered} <= {VERDICT_UNVERIFIED_COPY}
++    return [(r.offset, r.length) for r in res.recovered]
++
++
++def _raid1_first_missing(profile, n: int) -> tuple[Chunk, bytes]:
++    data = _payload(ROWS * SL)
++    stripes = [Stripe(None if i == 0 else _Flaky(data, []), 0, i + 1, UUID(int=i + 1)) for i in range(n)]
++    return Chunk(0, len(data), SL, profile | BTRFS_BLOCK_GROUP.DATA, n, 0, 1, stripes), data
++
++
++@pytest.mark.parametrize(("profile", "n"), [m for m in MIRRORS if m[0] != BTRFS_BLOCK_GROUP.DUP])
++def test_first_stripe_device_missing_tags_every_byte(profile, n) -> None:
++    chunk, data = _raid1_first_missing(profile, n)
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.data == data and res.failures == []
++    assert _tags(res) == [(0, len(data))]
++    assert "stripe 0" in res.recovered[0].detail and "stripe 1" in res.recovered[0].detail
++    assert res.outcome == "recovered"
++
++
++@pytest.mark.parametrize(("profile", "n"), MIRRORS)
++def test_first_copy_present_has_no_tag(profile, n) -> None:
++    chunk, data = _mirror_chunk(profile, n, {})
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.data == data and res.failures == [] and res.recovered == []
++    assert res.outcome == "normal"
++
++
++@pytest.mark.parametrize(("profile", "n"), MIRRORS)
++def test_unread_range_on_first_copy_tags_the_span_the_other_copy_served(profile, n) -> None:
++    # copy 0 fails inside the span; the span is read whole from copy 1, so all of it is copy-served
++    chunk, data = _mirror_chunk(profile, n, {0: [(SL + 4096, SL + 8192)]})
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.data == data and res.failures == []
++    assert _tags(res) == [(0, len(data))]
++    # a read that does not touch the bad range is served by copy 0: no tag
++    clean = _stream(chunk).read_partial(2 * SL, SL)
++    assert clean.data == data[2 * SL : 3 * SL] and clean.recovered == []
++
++
++@pytest.mark.parametrize(("profile", "n"), MIRRORS)
++def test_sub_block_retry_tags_exactly_the_pieces_from_other_copies(profile, n) -> None:
++    # every copy is bad somewhere: the span is re-read in 4 KiB sub-blocks, copy 0 serves all but
++    # its own bad sub-block, which comes from copy 1
++    bad = {i: [(SL + i * 8192, SL + i * 8192 + 4096)] for i in range(n)}
++    chunk, data = _mirror_chunk(profile, n, bad)
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.data == data and res.failures == []
++    assert _tags(res) == [(SL, 4096)]
++
++
++def test_pieces_next_to_a_gap_are_tagged_and_the_gap_is_unchanged() -> None:
++    # both copies bad at [2 SL + 1024, +512); copy 0 also bad over the rest of that 4 KiB sub-block
++    bad = {0: [(2 * SL, 2 * SL + 4096)], 1: [(2 * SL + 1024, 2 * SL + 1536)]}
++    chunk, data = _mirror_chunk(BTRFS_BLOCK_GROUP.RAID1, 2, bad)
++    res = _stream(chunk).read_partial(0, len(data))
++    assert [(f.offset, f.length) for f in res.failures] == [(2 * SL + 1024, 512)]
++    want = bytearray(data)
++    want[2 * SL + 1024 : 2 * SL + 1536] = bytes(512)
++    assert res.data == bytes(want)
++    # the sectors around the gap came from copy 1, coalesced per side of the gap
++    assert _tags(res) == [(2 * SL, 1024), (2 * SL + 1536, 4096 - 1536)]
++
++
++def test_raid10_first_stripe_missing_tags_its_mirror_group_only() -> None:
++    chunk, data = _raid10_chunk({})
++    stripes = list(chunk.stripes)
++    stripes[0] = stripes[0]._replace(fh=None)
++    chunk = chunk._replace(stripes=stripes)
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.data == data and res.failures == []
++    # group 0 (devices 0, 1) holds logical stripes 0, 2, 4, 6; group 1 is read from its first copy
++    assert _tags(res) == [(s * SL, SL) for s in (0, 2, 4, 6)]
++    assert all("stripe 0" in r.detail and "stripe 1" in r.detail for r in res.recovered)
++
++
++def test_raid10_unread_range_tags_exactly_the_sub_block_from_the_mirror() -> None:
++    # device 0 bad at [0, 4096), device 1 bad at [16384, 20480): unit 0 reads whole on neither copy,
++    # so only its first 4 KiB sub-block comes from device 1
++    bad = {0: [(0, 4096)], 1: [(16384, 20480)]}
++    chunk, data = _raid10_chunk(bad)
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.data == data and res.failures == []
++    assert _tags(res) == [(0, 4096)]
++
++
++def test_raid10_second_group_unread_on_its_first_copy() -> None:
++    # device 2 (first copy of group 1) bad in row 1 -> logical stripe 3 served whole from device 3
++    chunk, data = _raid10_chunk({2: [(SL + 512, SL + 1024)]})
++    res = _stream(chunk).read_partial(0, len(data))
++    assert res.data == data and res.failures == []
++    assert _tags(res) == [(3 * SL, SL)]
++
++
++@pytest.mark.parametrize("verify_csum", [True, False])
++def test_tags_do_not_depend_on_the_csum_switch(verify_csum) -> None:
++    chunk, data = _mirror_chunk(BTRFS_BLOCK_GROUP.RAID1, 2, {0: [(SL, SL + 512)]})
++    res = _stream(chunk).read_partial(0, len(data), verify_csum=verify_csum)
++    assert res.data == data and res.failures == []
++    assert _tags(res) == [(0, len(data))]
++
++
++def test_plain_read_is_unchanged() -> None:
++    chunk, data = _raid1_first_missing(BTRFS_BLOCK_GROUP.RAID1, 2)
++    s = _stream(chunk)
++    s.seek(0)
++    assert s.read(len(data)) == data
 diff --git b/tests/test_missing_beyond_tolerance.py b/tests/test_missing_beyond_tolerance.py
 new file mode 100644
 index 0000000..53a7526
