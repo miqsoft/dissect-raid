@@ -185,3 +185,29 @@ def test_draid_stream_serves_with_other_bytes_lost(cfg, switch):
     hit = [r for r in new.recovered if r.offset <= lost < r.offset + r.length]
     assert hit and all(r.verdict != raidz.VERDICT_CHECKSUM_VERIFIED for r in hit)
     assert all(raidz.EOF_PADDING_UNVERIFIED in r.detail for r in hit)
+
+
+def test_caller_flag_not_known_unencrypted_keeps_the_gap(switch):
+    switch(True)
+    rmap, ch, truth, eof, k = _case(1, 3, SECTOR, 1)
+    verify = raidz.make_blkptr_verifier(T._cksum(truth))
+    known = raidz.eof_known_sectors(rmap, eof)
+    _o, f, _d = raidz.read_row_tolerant(rmap, ch, SECTOR, verify, known_zero=known, known_zero_unverified=False)
+    assert _gap_at(f, k) and any(raidz.EOF_KNOWN_ZERO_NOT_SERVED in r for _o2, _n, r in f)
+    out, f, _d = raidz.read_row_tolerant(rmap, ch, SECTOR, verify, known_zero=known, known_zero_unverified=True)
+    assert not _gap_at(f, k) and out[k: k + SECTOR] == truth[k: k + SECTOR]
+
+
+def test_draid_entry_flag_not_known_unencrypted_keeps_the_gap(switch):
+    switch(True)
+    cfg = T.DRAID1
+    psize = cfg.ndata * 4 * SECTOR
+    eof = psize - SECTOR
+    rows, children, truth = T._draid_case(cfg, psize, eof)
+    lost = T._draid_damage(rows, children)
+    r0 = rows[0].rmap
+    for c in r0.data_columns[: r0.nparity + 1]:
+        T._bad(children, c, 0, SECTOR)
+    verify = raidz.make_blkptr_verifier(T._cksum(truth))
+    new = DraidStream(cfg, children, [DraidBlock(0, psize)], eof_known_zero=[(eof, verify, False)]).read_partial(0, psize)
+    assert any(f.offset <= lost < f.offset + f.length for f in new.failures)

@@ -530,6 +530,7 @@ def read_row_tolerant(
     min_sector: int = MIN_READ_SECTOR,
     known_zero: frozenset[tuple[int, int]] | set[tuple[int, int]] | None = None,
     known_zero_verify: Callable[[bytes], bool | None] | None = None,
+    known_zero_unverified: bool = True,
 ) -> tuple[bytes, list[tuple[int, int, str]], str | None]:
     """Read a row, recovering everything that is recoverable at SECTOR granularity.
 
@@ -620,7 +621,8 @@ def read_row_tolerant(
          itself is not "rebuilt": it is past EOF);
        - if gaps remain (other bytes of the block stay lost, so the block checksum cannot decide),
          nothing was rejected, and every known piece that reads holds zeros, the second result is
-         served with its gaps (:data:`SERVE_UNVERIFIED_EOF_PADDING`): ``detail`` ends with "EOF zero
+         served with its gaps (:data:`SERVE_UNVERIFIED_EOF_PADDING`, and ``known_zero_unverified``,
+         which a caller sets False where it does not know the block to be unencrypted): ``detail`` ends with "EOF zero
          padding: ... so the block checksum cannot decide", and :func:`rebuild_verdict` gives the
          row's own parity verdict ("parity cross-check agrees" where a spare parity checked every
          rebuilt position, else "unverifiable rebuild"), never "block checksum verified";
@@ -632,7 +634,7 @@ def read_row_tolerant(
     eof_note = eof_unserved = None
     if known_zero:
         children, eof_note, eof_unserved = _eof_known_zero_decision(
-            rmap, children, sector, verify, min_sector, known_zero, known_zero_verify
+            rmap, children, sector, verify, min_sector, known_zero, known_zero_verify, known_zero_unverified
         )
     data_cols = rmap.data_columns
     if all(children.get(c.devidx) is not None for c in data_cols):
@@ -1188,7 +1190,8 @@ def readable_padding_nonzero(rmap: RaidzMap, children, known_zero, piece: int = 
     return bad
 
 
-def _eof_known_zero_decision(rmap, children, sector, verify, min_sector, known_zero, known_zero_verify=None):
+def _eof_known_zero_decision(rmap, children, sector, verify, min_sector, known_zero, known_zero_verify=None,
+                             known_zero_unverified=True):
     """-> (children to read with, note for ``detail`` or None, (closable ranges, why) or None).
 
     See :func:`read_row_tolerant` step 4. The trial reads call the function itself (not the module
@@ -1205,7 +1208,7 @@ def _eof_known_zero_decision(rmap, children, sector, verify, min_sector, known_z
     closable = _ranges_minus(a_fail, unsolved)
     if not closable:
         return children, None, None
-    if unsolved and not rejected and SERVE_UNVERIFIED_EOF_PADDING:
+    if unsolved and not rejected and SERVE_UNVERIFIED_EOF_PADDING and known_zero_unverified:
         # Other bytes of the block stay lost, so the block checksum cannot decide. The rebuild is
         # served all the same, with its own verdict (a spare parity still cross-checks it inside the
         # trial read: a disagreement lands in ``rejected`` and is never served), if every READABLE

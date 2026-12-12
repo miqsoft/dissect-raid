@@ -251,10 +251,13 @@ class DraidStream:
         blocks: The file's L0 blocks, in file order. Each block contributes ``psize`` bytes; the
             file's logical size is their sum (a caller with a shorter real file size trims).
         perms: A pre-generated permutation table, to avoid regenerating it per stream.
-        eof_known_zero: Optional, one entry per block: ``None``, or ``(eof, verify)`` for
-            an UNCOMPRESSED block (``lsize == psize``) -- ``eof`` the file's end as an offset into the
-            block's psize bytes (``file_size - file offset of the block``), ``verify`` the block
-            checksum predicate (``raidz.make_blkptr_verifier``) or ``None``. See
+        eof_known_zero: Optional, one entry per block: ``None``, or ``(eof, verify)`` or
+            ``(eof, verify, unverified_ok)`` for an UNCOMPRESSED, unencrypted block (``lsize == psize``)
+            -- ``eof`` the file's end as an offset into the block's psize bytes (``file_size - file
+            offset of the block``), ``verify`` the block checksum predicate
+            (``raidz.make_blkptr_verifier``) or ``None``, ``unverified_ok`` (default True) False where
+            the caller does not know the block to be unencrypted: then only a rebuild the block
+            checksum verifies is served. See
             :meth:`read_block_partial`. ``None`` (the default) or an all-``None`` list: behaviour
             byte-identical to the stream without this argument.
     """
@@ -302,7 +305,9 @@ class DraidStream:
 
     def _read_block_eof_known_zero(self, index: int, first: PartialRead) -> PartialRead:
         """The EOF known-zero re-read of block ``index`` (see :meth:`read_block_partial`)."""
-        eof, verify = self.eof_known_zero[index]
+        entry = self.eof_known_zero[index]
+        eof, verify = entry[0], entry[1]
+        unverified_ok = entry[2] if len(entry) > 2 else True
         blk = self.blocks[index]
         sector = 1 << self.config.ashift
         buf = bytearray(blk.psize)
@@ -332,7 +337,7 @@ class DraidStream:
         closable = _ranges_minus([(f.offset, f.length) for f in first.failures], unsolved)
         if not closable:
             return first
-        if unsolved and not rejected and _raidz.SERVE_UNVERIFIED_EOF_PADDING:
+        if unsolved and not rejected and _raidz.SERVE_UNVERIFIED_EOF_PADDING and unverified_ok:
             # other bytes of the block stay lost, so the block checksum cannot decide: serve the rows read
             # with the padding as zeros, each with its own parity verdict, if every READABLE padding piece of
             # the block reads as zero (raidz.read_row_tolerant step 4)
