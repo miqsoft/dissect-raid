@@ -20,10 +20,10 @@ Expected:
 | dissect.volume | 377 | 53 |
 | dissect.btrfs | 140 | 24 |
 | dissect.extfs | 28 | 0 |
-| dissect.zfs | 299 | 70 |
+| dissect.zfs | 311 | 70 |
 | dissect.snapraid | 61 | 15 |
 
-The skipped tests need the multi-GiB evaluation corpus, which is not included. If you have it, set `RAID_CORPUS=<corpus root>` and they run as well: volume 430 passed, btrfs 164, extfs 28, zfs 361 (8 skipped: 3 need libzpool, 2 compare against a commit from the removed history, 3 are parameter cases where a RAID-Z geometry cannot exist), snapraid 76.
+The skipped tests need the multi-GiB evaluation corpus, which is not included. If you have it, set `RAID_CORPUS=<corpus root>` and they run as well: volume 430 passed, btrfs 164, extfs 28, zfs 373 (8 skipped: 3 need libzpool, 2 compare against a commit from the removed history, 3 are parameter cases where a RAID-Z geometry cannot exist), snapraid 76.
 
 ## What is in here
 
@@ -60,4 +60,4 @@ We are submitting these changes to fox-it Dissect one at a time, small fixes fir
 
 ## Note
 
-The first commit (`59d09da`, Release snapshot) is the pinned code that produced the paper's results, together with the ZFS file walk (`c405fe3`). It was prepared for double-blind review: history removed, and identifying paths, project names and internal labels removed from comments, messages and test names (some test files renamed). That preparation changed no code path. Later commits change code: fixes for bugs found after the paper, and a check verdict on every rebuilt range (see the package READMEs). To reproduce the paper's numbers, check out the pinned commits.
+The first commit (`59d09da`, Release snapshot) is the pinned code that produced the paper's results, together with the ZFS file walk (`c405fe3`). It was prepared for double-blind review: history removed, and identifying paths, project names and internal labels removed from comments, messages and test names (some test files renamed). That preparation changed no code path. Later commits change code: fixes for bugs found after the paper, a check verdict on every rebuilt range, and the served EOF-padding rebuild that the block checksum cannot decide (see the package READMEs). To reproduce the paper's numbers, check out the pinned commits.
