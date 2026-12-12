@@ -71,6 +71,7 @@ from dissect.zfs.draid import (
     permute_id,
 )
 from dissect.zfs.exceptions import RAIDZError
+from dissect.zfs import raidz as _raidz
 from dissect.zfs.raidz import (
     EOF_KNOWN_ZERO_NOT_SERVED,
     MIN_READ_SECTOR,
@@ -80,9 +81,11 @@ from dissect.zfs.raidz import (
     _rejected_kinds,
     _split_rejected,
     eof_known_sectors,
+    eof_unverified_note,
     known_zero_children,
     read_row,
     read_row_tolerant,
+    readable_padding_nonzero,
     rebuild_verdict,
 )
 from dissect.zfs.stream import (
@@ -285,8 +288,10 @@ class DraidStream:
         With an ``eof_known_zero`` entry for this block and gaps in the result, the block is read
         again with the zero padding past the file's EOF taken as known (``raidz.read_row_tolerant``'s
         ``known_zero``, from ``raidz.eof_known_sectors`` per row; never a piece that straddles EOF).
-        That second read is served only if every row of it is gap-free AND the block checksum
-        verifies the whole block; otherwise the first result is returned, with
+        That second read is served if every row of it is gap-free AND the block checksum verifies
+        the whole block; or, when gaps remain (so the block checksum cannot decide), if nothing in it
+        was rejected and every readable padding piece reads as zero, with each row's own parity
+        verdict (:data:`raidz.SERVE_UNVERIFIED_EOF_PADDING`); otherwise the first result is returned, with
         ``[eof_known_zero_not_served: <why>]`` appended to the reason of each gap the mask would
         have closed (see :meth:`_read_block_eof_known_zero`).
         """
@@ -327,7 +332,24 @@ class DraidStream:
         closable = _ranges_minus([(f.offset, f.length) for f in first.failures], unsolved)
         if not closable:
             return first
-        if unsolved:
+        if unsolved and not rejected and _raidz.SERVE_UNVERIFIED_EOF_PADDING:
+            # other bytes of the block stay lost, so the block checksum cannot decide: serve the rows read
+            # with the padding as zeros, each with its own parity verdict, if every READABLE padding piece of
+            # the block reads as zero (raidz.read_row_tolerant step 4)
+            nonzero = sum(
+                readable_padding_nonzero(
+                    row.rmap, self.children,
+                    eof_known_sectors(row.rmap, eof - row.abd_offset, row.data_size, MIN_READ_SECTOR))
+                for row in self._rows[index])
+            if not nonzero:
+                note = eof_unverified_note(len(used), sum(n for _o, n, _w in unsolved))
+                return PartialRead(
+                    bytes(buf),
+                    [UnrecoverableRange(o, n, w) for o, n, w in fails],
+                    [RecoveredRange(o, n, f"{d}; {note}", rebuild_verdict(d)) for o, n, d in rebuilt],
+                )
+            why = f"{nonzero} readable padding pieces of the block are not zero"
+        elif unsolved:
             why = (f"{sum(n for _o, n, _w in unsolved)} bytes stay gaps even with the padding taken as zeros, "
                    "so the block checksum cannot decide")
         elif rejected:

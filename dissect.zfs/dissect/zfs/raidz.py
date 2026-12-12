@@ -601,8 +601,8 @@ def read_row_tolerant(
     4. **Known zeros past the file's EOF (optional).** ``known_zero`` is a set of
        ``(map_index, column-relative offset)`` of :data:`MIN_READ_SECTOR`-byte pieces of data columns
        that the CALLER knows hold zeros: the pieces lying wholly at or past the file's EOF inside an
-       uncompressed block (a file's last record is written whole, its tail zero-padded, and the
-       padding is covered by the block checksum) -- see :func:`eof_known_sectors`, which never
+       uncompressed, unencrypted block (a file's last record is written whole, its tail zero-padded,
+       and the padding is covered by the block checksum) -- see :func:`eof_known_sectors`, which never
        includes a piece that straddles EOF. ``None`` or empty: behaviour byte-identical to the reader
        without this argument. Otherwise:
 
@@ -618,9 +618,16 @@ def read_row_tolerant(
          the data, a non-match decides nothing. ``verify`` still drives the reads themselves.) Then ``detail`` ends with "EOF zero padding: ... block
          checksum verified", and the rebuilt ranges go to ``rebuilt_out`` as usual (a known piece
          itself is not "rebuilt": it is past EOF);
-       - otherwise (no ``verify``, it cannot decide, it rejects the data, or gaps remain) the result
-         without the mask is returned unchanged, except that each gap the mask would have closed has
-         ``[eof_known_zero_not_served: <why>]`` appended to its reason (:data:`EOF_KNOWN_ZERO_NOT_SERVED`).
+       - if gaps remain (other bytes of the block stay lost, so the block checksum cannot decide),
+         nothing was rejected, and every known piece that reads holds zeros, the second result is
+         served with its gaps (:data:`SERVE_UNVERIFIED_EOF_PADDING`): ``detail`` ends with "EOF zero
+         padding: ... so the block checksum cannot decide", and :func:`rebuild_verdict` gives the
+         row's own parity verdict ("parity cross-check agrees" where a spare parity checked every
+         rebuilt position, else "unverifiable rebuild"), never "block checksum verified";
+       - otherwise (no ``verify``, it cannot decide, it rejects the data, a readable known piece is
+         not zero, or the switch is off) the result without the mask is returned unchanged, except
+         that each gap the mask would have closed has ``[eof_known_zero_not_served: <why>]``
+         appended to its reason (:data:`EOF_KNOWN_ZERO_NOT_SERVED`).
     """
     eof_note = eof_unserved = None
     if known_zero:
@@ -1012,7 +1019,8 @@ def eof_known_sectors(
 
     This is the evaluation harness's scorer rule (``eof_known_sectors`` in bad_sectors_several_disks.py)
     in the reader's coordinates. The caller must not pass it for a compressed block
-    (``lsize != psize``): there the bytes past the compressed payload are not the file's padding.
+    (``lsize != psize``): there the bytes past the compressed payload are not the file's padding;
+    nor for an encrypted block: its padding is stored as ciphertext, not zeros.
     """
     out = set()
     pos = 0
@@ -1142,6 +1150,44 @@ def _rejected_kinds(rejected: list) -> str:
          "parity_inconsistent": "its parity rebuilds disagree"}[k] for k in kinds)
 
 
+#: Serve a rebuild that takes the EOF zero padding as known when the block checksum cannot decide
+#: because other bytes of the block stay lost (see :func:`read_row_tolerant` step 4). Its verdict is
+#: then the parity check of the rebuild itself, never the block checksum.
+SERVE_UNVERIFIED_EOF_PADDING = True
+#: Phrase of the ``detail`` note of such a rebuild (the block checksum did not check it).
+EOF_PADDING_UNVERIFIED = "block checksum cannot decide"
+
+
+def eof_unverified_note(n_used: int, n_lost: int) -> str:
+    return (f"EOF zero padding: {n_used} unreadable {MIN_READ_SECTOR}-byte pieces wholly past the file's EOF "
+            f"taken as known zeros; {n_lost} other bytes of the block stay gaps, so the "
+            f"{EOF_PADDING_UNVERIFIED}")
+
+
+def readable_padding_nonzero(rmap: RaidzMap, children, known_zero, piece: int = MIN_READ_SECTOR) -> int:
+    """How many READABLE pieces of ``known_zero`` ((map_index, column-relative offset), see
+    :func:`eof_known_sectors`) do not read as zeros. A piece that does not read is skipped."""
+    cols = {c.map_index: c for c in rmap.columns}
+    bad = 0
+    for mi, lo in sorted(known_zero):
+        c = cols.get(mi)
+        if c is None or mi < rmap.nparity or lo >= c.size:
+            continue
+        fh = children.get(c.devidx)
+        if fh is None:
+            continue
+        n = min(piece, c.size - lo)
+        try:
+            fh.seek(c.offset + lo)
+            got = fh.read(n)
+        except OSError:
+            continue
+        if got is None or len(got) != n:
+            continue
+        bad += any(got)
+    return bad
+
+
 def _eof_known_zero_decision(rmap, children, sector, verify, min_sector, known_zero, known_zero_verify=None):
     """-> (children to read with, note for ``detail`` or None, (closable ranges, why) or None).
 
@@ -1159,7 +1205,16 @@ def _eof_known_zero_decision(rmap, children, sector, verify, min_sector, known_z
     closable = _ranges_minus(a_fail, unsolved)
     if not closable:
         return children, None, None
-    if unsolved:
+    if unsolved and not rejected and SERVE_UNVERIFIED_EOF_PADDING:
+        # Other bytes of the block stay lost, so the block checksum cannot decide. The rebuild is
+        # served all the same, with its own verdict (a spare parity still cross-checks it inside the
+        # trial read: a disagreement lands in ``rejected`` and is never served), if every READABLE
+        # padding piece of the block reads as zero: the assumption checked on the evidence.
+        nonzero = readable_padding_nonzero(rmap, children, known_zero)
+        if not nonzero:
+            return wrapped, eof_unverified_note(len(used), sum(n for _o, n, *_ in unsolved)), None
+        why = f"{nonzero} readable padding pieces of the block are not zero"
+    elif unsolved:
         why = (f"{sum(n for _o, n, *_ in unsolved)} bytes stay gaps even with the padding taken as zeros, "
                "so the block checksum cannot decide")
     elif rejected:
@@ -1197,6 +1252,8 @@ def rebuild_verdict(detail: str | None) -> str:
     detail = detail or ""
     if VERDICT_CHECKSUM_VERIFIED in detail:
         return VERDICT_CHECKSUM_VERIFIED
+    # an EOF padding note (served without the block checksum) follows the row's own check phrase
+    detail = detail.split("; EOF zero padding:", 1)[0]
     if detail.endswith("every rebuilt sector cross-checked between parities, all agree"):
         return VERDICT_CROSS_CHECK_AGREES
     return VERDICT_UNVERIFIABLE_REBUILD
