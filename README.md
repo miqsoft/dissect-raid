@@ -40,7 +40,7 @@ The patches show our changes against upstream fox-it Dissect (`dissect.volume` d
 
 Per-position read in the ZFS file walk (RAID-Z survivor reads): an uncompressed file data block that cannot be rebuilt whole is read per sector position instead of being dropped as one gap. Surviving data columns are returned as read, positions with at most p unknown columns are rebuilt from parity and tagged as rebuilt, every other byte is a gap with its reason. Metadata blocks are still used only whole and with a matching checksum. It is on when the `dissect.zfs` tree on `PYTHONPATH` carries the marker file named in `zfs-file-walk/_fixarm.py` (`MARKER`) with a variant listed in `PERPOS_HEADS`; `zfs-file-walk/README.md` has the details. With it, the walk reproduces the paper's RAID-Z per-position row: 224 of 491 survivor sets exact, 0 wrong bytes.
 
-Mapping ddrescue mapfiles to read errors and volume gaps to file offsets was done by the evaluation scripts. They are published with the dataset and the per-run results on Zenodo: https://zenodo.org/records/23224458
+Mapping ddrescue mapfiles to read errors and volume gaps to file offsets was done by the evaluation scripts. They are published with the dataset and the per-run results on Zenodo: https://doi.org/10.5281/zenodo.23213716
 
 ## Upstream
 
