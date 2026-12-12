@@ -65,7 +65,8 @@ def _case(nparity, ndata, eof_from_end, n_pad_cols_bad, pad=None, n_parity_bad=N
 
 def _read(rmap, ch, data, eof):
     verify = raidz.make_blkptr_verifier(T._cksum(data))
-    return raidz.read_row_tolerant(rmap, ch, SECTOR, verify, known_zero=raidz.eof_known_sectors(rmap, eof))
+    return raidz.read_row_tolerant(rmap, ch, SECTOR, verify, known_zero=raidz.eof_known_sectors(rmap, eof),
+                                   known_zero_unverified=True)
 
 
 def _wrong_served(out, fails, truth, n):
@@ -148,7 +149,7 @@ def test_random_damage_never_serves_a_wrong_byte(switch):
         switch(False)
         _d0, f0, _x = raidz.read_row_tolerant(rmap, children, SECTOR, verify, known_zero=known)
         switch(True)
-        d1, f1, x1 = raidz.read_row_tolerant(rmap, children, SECTOR, verify, known_zero=known)
+        d1, f1, x1 = raidz.read_row_tolerant(rmap, children, SECTOR, verify, known_zero=known, known_zero_unverified=True)
         assert _wrong_served(d1, f1, truth, len(truth)) == 0, trial
         g0, g1 = sum(n for _o, n, _r in f0), sum(n for _o, n, _r in f1)
         assert g1 <= g0, trial
@@ -174,7 +175,7 @@ def test_draid_stream_serves_with_other_bytes_lost(cfg, switch):
     assert any(f.offset <= lost < f.offset + f.length and raidz.EOF_KNOWN_ZERO_NOT_SERVED in f.reason
                for f in old.failures)
     switch(True)
-    new = DraidStream(cfg, children, blocks, eof_known_zero=[(eof, verify)]).read_partial(0, psize)
+    new = DraidStream(cfg, children, blocks, eof_known_zero=[(eof, verify, True)]).read_partial(0, psize)
     assert not any(f.offset <= lost < f.offset + f.length for f in new.failures)
     assert new.data[lost: lost + SECTOR] == truth[lost: lost + SECTOR]
     assert new.failures and any(f.offset == 0 for f in new.failures)
@@ -194,6 +195,8 @@ def test_caller_flag_not_known_unencrypted_keeps_the_gap(switch):
     known = raidz.eof_known_sectors(rmap, eof)
     _o, f, _d = raidz.read_row_tolerant(rmap, ch, SECTOR, verify, known_zero=known, known_zero_unverified=False)
     assert _gap_at(f, k) and any(raidz.EOF_KNOWN_ZERO_NOT_SERVED in r for _o2, _n, r in f)
+    _o, f, _d = raidz.read_row_tolerant(rmap, ch, SECTOR, verify, known_zero=known)  # default: not known
+    assert _gap_at(f, k)
     out, f, _d = raidz.read_row_tolerant(rmap, ch, SECTOR, verify, known_zero=known, known_zero_unverified=True)
     assert not _gap_at(f, k) and out[k: k + SECTOR] == truth[k: k + SECTOR]
 
@@ -209,5 +212,6 @@ def test_draid_entry_flag_not_known_unencrypted_keeps_the_gap(switch):
     for c in r0.data_columns[: r0.nparity + 1]:
         T._bad(children, c, 0, SECTOR)
     verify = raidz.make_blkptr_verifier(T._cksum(truth))
-    new = DraidStream(cfg, children, [DraidBlock(0, psize)], eof_known_zero=[(eof, verify, False)]).read_partial(0, psize)
-    assert any(f.offset <= lost < f.offset + f.length for f in new.failures)
+    for entry in ((eof, verify, False), (eof, verify)):  # the two-field form: not known unencrypted
+        new = DraidStream(cfg, children, [DraidBlock(0, psize)], eof_known_zero=[entry]).read_partial(0, psize)
+        assert any(f.offset <= lost < f.offset + f.length for f in new.failures)

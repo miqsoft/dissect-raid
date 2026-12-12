@@ -384,13 +384,7 @@ def test_no_mask_is_byte_identical_to_baseline_raidz():
                 n_diff_mask += 1
                 assert r_m[0] == truth
             if r_m[0] != r_old[0]:
-                # changed only where gaps closed; never a wrong byte outside the gaps (a rebuild the block
-                # checksum cannot decide is served with its parity verdict: SERVE_UNVERIFIED_EOF_PADDING)
-                gap = bytearray(len(truth))
-                for o, n, _r in r_m[1]:
-                    gap[o: o + n] = b"\x01" * n
-                assert all(gap[i] or r_m[0][i] == truth[i] for i in range(len(truth)))
-                assert r_m[1] == [] or raidz.SERVE_UNVERIFIED_EOF_PADDING
+                assert r_m[1] == [] and r_m[0] == truth and verify is not None
     assert n_diff_mask > 0  # the random damage did exercise the mask
 
 

@@ -255,8 +255,8 @@ class DraidStream:
             ``(eof, verify, unverified_ok)`` for an UNCOMPRESSED, unencrypted block (``lsize == psize``)
             -- ``eof`` the file's end as an offset into the block's psize bytes (``file_size - file
             offset of the block``), ``verify`` the block checksum predicate
-            (``raidz.make_blkptr_verifier``) or ``None``, ``unverified_ok`` (default True) False where
-            the caller does not know the block to be unencrypted: then only a rebuild the block
+            (``raidz.make_blkptr_verifier``) or ``None``, ``unverified_ok`` (default False) True only
+            where the caller knows the block to be unencrypted: otherwise only a rebuild the block
             checksum verifies is served. See
             :meth:`read_block_partial`. ``None`` (the default) or an all-``None`` list: behaviour
             byte-identical to the stream without this argument.
@@ -307,7 +307,7 @@ class DraidStream:
         """The EOF known-zero re-read of block ``index`` (see :meth:`read_block_partial`)."""
         entry = self.eof_known_zero[index]
         eof, verify = entry[0], entry[1]
-        unverified_ok = entry[2] if len(entry) > 2 else True
+        unverified_ok = entry[2] if len(entry) > 2 else False
         blk = self.blocks[index]
         sector = 1 << self.config.ashift
         buf = bytearray(blk.psize)
